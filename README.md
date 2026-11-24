@@ -39,3 +39,4 @@ Finally, there is also an Autonomous mode of this game mimicking a “cheat code
 ## References
 
 - https://learn.sparkfun.com/tutorials/simultaneous-rfid-tag-reader-hookup-guide/all
+- https://www.mazes.ws/mazes-simple-puzzle-five.htm
