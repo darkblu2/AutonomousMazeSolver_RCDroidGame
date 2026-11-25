@@ -9,6 +9,8 @@ The user can play this game via a Nav switch or the website, where they can send
 
 Finally, there is also an Autonomous mode of this game mimicking a “cheat code” where we will use the Flood Fill algorithm to find the shortest path to the exit. Flood fill path will be the shortest path that collects all gems and exits the maze, and considers the terrain difference effects as well. This will be our comparison for how we grade our players score time-wise. So if we take 3 minutes in Autonomous Mode to complete the path to the exit, and our player in Controller Mode takes 3 minutes 5 seconds this will give them a high score since they are relatively close to the shortest found path. The high scores and shortest path found will be saved in Non-Volatile Memory. 
 
+!(Maze Image)[Images/finalproject_rcdroid_maze_formatted.png]
+
 ### Parts List
 
 - ESP32-S3 x2
