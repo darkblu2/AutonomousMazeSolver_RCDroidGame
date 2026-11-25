@@ -11,6 +11,9 @@ Finally, there is also an Autonomous mode of this game mimicking a “cheat code
 
 ![Maze Image](Images/finalproject_rcdroid_maze_formatted.png)
 
+<img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Screenshot" width="250" height="250">
+
+
 ### Parts List
 
 - ESP32-S3 x2
