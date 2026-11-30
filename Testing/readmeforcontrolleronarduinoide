@@ -1,0 +1,204 @@
+Open Starship_Controller.ino in Arduino IDE.
+
+Keep all four files in the same folder. Arduino IDE will compile the accompanying .cpp and header files automatically. The .ino is intentionally minimal because setup() and loop() are already defined in controller.cpp.
+2. Install ESP32 board support
+In Arduino IDE, navigate to File → Preferences → Additional Boards Manager URLs.
+
+Add:
+https://espressif.github.io/arduino-esp32/package_esp32_index.json
+
+
+Then navigate to Tools → Board → Boards Manager.
+
+Search for esp32.
+
+
+
+
+
+
+
+
+
+
+esp32 by Espressif Systems
+
+Install version: 3.3.7
+Matches our successfully compiled PlatformIO firmware.
+
+Do not select Arduino core 2.x or automatically upgrade to 4.x. Our firmware uses the newer ESP-NOW and LEDC APIs.
+3. Complete Arduino IDE Tools configuration
+Navigate to Tools → Board → esp32 → ESP32S3 Dev Module.
+
+Set the following:
+Tools menu setting	Value
+Board	ESP32S3 Dev Module
+CPU Frequency	240 MHz (WiFi)
+Flash Size	8 MB (64 Mb)
+Flash Mode	QIO 80 MHz
+Partition Scheme	8M Flash (3MB APP/1.5MB FAT)
+PSRAM	Disabled
+USB CDC On Boot	Enabled
+USB Mode	Hardware CDC and JTAG
+Upload Mode	UART0 / Hardware CDC
+USB DFU On Boot	Disabled
+USB Firmware MSC On Boot	Disabled
+Upload Speed	460800
+Arduino Runs On	Core 1
+Events Run On	Core 1
+Core Debug Level	None
+Erase All Flash Before Sketch Upload	Disabled
+JTAG Adapter	Disabled
+Port	Controller's COM port
+
+These settings assume the same 8 MB, no-PSRAM board configuration that successfully compiled in PlatformIO. The physical module's specifications should take precedence if different.
+
+The USB settings are particularly important for getting serial monitor output through the ESP32-S3 native USB connector. 
+— Arduino ESP32 latest documentation+2
+
+4. Install required libraries
+Navigate to Sketch → Include Library → Manage Libraries.
+
+Search for and install the following four libraries.
+Adafruit BusIO
+
+Version: 1.17.4
+Communication support for Adafruit peripherals
+
+
+Adafruit GFX Library
+
+Version: 2.0.0 if available, or compatible 1.x
+LCD graphics and text rendering
+
+
+Adafruit ST7735 and ST7789 Library
+
+Version: Compatible release
+240 × 240 LCD driver
+
+
+Adafruit MPR121
+
+Version: 1.2.1
+Capacitive keypad with auto-configuration
+
+
+Select Install All if Arduino IDE asks whether to install additional dependencies.
+
+MPR121 version 1.2.1 is important because our code uses automatic keypad configuration:
+keyOK = keypad.begin(0x5A, &Wire, 12, 6, true);
+
+
+This addresses the capacitive keypad detection issue we encountered previously. 
+GitHub+1
+
+
+The following libraries are already included in the ESP32 board package and do not need separate installation:
+- WiFi and ESP-NOW
+- Wire (I2C) and SPI
+- Preferences (persistent high scores)
+- FreeRTOS
+- ESP Wi-Fi and random-number APIs
+You do not need to install the RFID, ToF or APDS9960 libraries on the controller.
+5. Complete controller wiring reference
+These are the exact GPIO definitions in our current controller firmware.
+Navigation switch and pushbutton
+Signal	ESP32-S3
+UP	GPIO 13
+DOWN	GPIO 11
+LEFT	GPIO 12
+RIGHT	GPIO 10
+CENTER	GPIO 14
+Common	GND
+Mode/reset pushbutton	GPIO 18
+Other pushbutton terminal	GND
+
+ST7789 LCD — SPI
+LCD pin	ESP32-S3
+CS	GPIO 4
+SCL / SCK	GPIO 5
+SDA / MOSI	GPIO 6
+DC	GPIO 7
+RES / RST	GPIO 15
+VCC	3.3V-compatible supply
+GND	GND
+BL / Backlight	Per LCD module requirements
+
+MPR121 capacitive keypad — I2C
+Keypad pin	ESP32-S3
+SDA	GPIO 8
+SCL	GPIO 9
+VCC	3.3V
+GND	GND
+IRQ	Not connected
+I2C address	0x5A
+
+Speaker and potentiometer
+Signal	ESP32-S3
+Audio PWM output	GPIO 17
+Potentiometer wiper	GPIO 1
+Potentiometer outer terminal	3.3V
+Potentiometer other outer terminal	GND
+
+Leave the speaker disconnected until we confirm its driver circuit. A low-impedance speaker should not be connected directly to an ESP32 GPIO.
+
+The four original navigation GPIOs are preserved. The other controller pins are our previously proposed assignments, not yet verified against your physical wiring.
+6. ESP-NOW configuration
+No additional Arduino IDE configuration is necessary for ESP-NOW.
+
+Our shared Protocol.h already contains:
+constexpr uint8_t CHANNEL = 1;
+
+constexpr uint8_t CONTROLLER_MAC[] = {
+    0x94, 0xA9, 0x90, 0xDB, 0xC5, 0x80
+};
+
+constexpr uint8_t DROID_MAC[] = {
+    0x1C, 0xDB, 0xD4, 0x9C, 0x2D, 0x9C
+};
+
+
+Setting	Value
+Controller STA MAC	94:A9:90:DB:C5:80
+Droid STA MAC	1C:DB:D4:9C:2D:9C
+Wi-Fi channel	1
+Access point	ESP32-Nav
+Password	12345678
+Website	192.168.4.1
+
+If you are using a different physical ESP32-S3 from before, we will need to update the MAC addresses in both firmware projects.
+7. Upload and serial monitor
+If you're running Arduino IDE on Windows, make sure the controller USB device is not currently attached to WSL. Windows and WSL cannot independently use the same USB device simultaneously.
+
+In Arduino IDE:
+
+Verify
+Compile controller firmware.
+
+
+
+Upload
+Flash the connected controller ESP32-S3.
+
+
+
+Serial Monitor
+115200 baud, New Line.
+
+
+8. All controller debugging commands remain available
+Command	Purpose
+help	List supported commands
+status	System status
+nav debug	Navigation switch testing
+lcd test	LCD test
+keypad raw	Capacitive keypad testing
+audio on	Enable audio driver
+audio test	Play test sound
+audio off	Disable audio
+sim on	Enable isolated game simulation
+sim start	Start simulated mission
+d status	Remote droid status
+d debug 1	Remote droid debugging
+!	Emergency stop request
