@@ -1,0 +1,1201 @@
+/*
+ * ECE 4180 - Mouse Droid: guided maze traversal and calibration
+ * Board: ESP32-S3, Arduino ESP32 core 3.x
+ * Library: Adafruit VL53L0X (same as the previous tests)
+ *
+ * Connect to Droid-Calibrate / maze4180, then open http://192.168.4.1.
+ * Each direction button starts one named, bounded movement test.
+ * ToF readings are logged and used for directional wall blocking.
+ * Optional proportional steering is active only during forward movement.
+ * Logs live in RAM. Download before resetting or removing battery power.
+ *
+ * Supervised calibration ONLY: clear the path, start with short durations,
+ * and keep a physical motor power cutoff accessible. Wi-Fi STOP is best-effort.
+ */
+
+#include <Arduino.h>
+#include <Wire.h>
+#include <Adafruit_VL53L0X.h>
+#include <WiFi.h>
+#include <WebServer.h>
+#include <esp_timer.h>
+#include <driver/gpio.h>
+#include <atomic>
+#include <math.h>
+#include <string.h>
+#include <stdlib.h>
+
+// ============================================================================
+// 1. HARDWARE AND TEST CONFIGURATION
+// ============================================================================
+
+const int AIN1 = 4, AIN2 = 5, PWMA = 6;     // Left motor
+const int BIN1 = 15, BIN2 = 16, PWMB = 17;  // Right motor
+const int STBY = 7;                        // TB6612FNG enable
+const int PWM_FREQUENCY = 20000;
+const int PWM_BITS = 8;
+
+const int SDA_PIN = 8;
+const int SCL_PIN = 9;
+const int SENSOR_COUNT = 3;
+const int XSHUT[SENSOR_COUNT] = {41, 42, 40};
+const uint8_t ADDRESS[SENSOR_COUNT] = {0x30, 0x31, 0x32};
+const char* const SENSOR_NAME[] = {"front", "left", "right"};
+
+const char* const AP_NAME = "Droid-Calibrate";
+const char* const AP_PASSWORD = "maze4180";
+
+const int MAX_DURATION_MS = 3000;
+const int MIN_DURATION_MS = 50;
+const int MAX_PWM = 180;             // Limit for supervised calibration
+const int STATIC_SAMPLES = 3;       // Per sensor, before and after movement
+const int SAMPLE_GAP_MS = 20;        // Minimum pause between individual reads
+const int SETTLE_MS = 250;           // Allow coasting to finish before final scan
+const int MAX_TESTS = 24;
+const int MAX_ROWS = 192;
+
+// Reference receiver thresholds: F 40/55, L 65/75, R 20/30 mm.
+// Increase front clearance for early tile tests because the robot coasts
+// and optical measurements are not instantaneous. Side limits unchanged.
+const uint16_t STOP_MM[SENSOR_COUNT] = {80, 65, 20};
+const uint16_t RESUME_MM[SENSOR_COUNT] = {95, 75, 30};
+
+// A wall used for steering must have a valid, nearby return. Do not steer
+// toward distant walls across an intersection or use weak-signal distances.
+const uint16_t TRACK_WALL_MAX[SENSOR_COUNT] = {170, 215, 155};
+const int TARGET_LEFT_MM = 153;
+const int TARGET_RIGHT_MM = 89;
+const float DEFAULT_STEERING_KP = 0.35f;  // PWM counts per mm of lateral error
+const int STEERING_DEADBAND_MM = 5;
+const int DEFAULT_TILE_MS = 1300;
+const int DEFAULT_TURN_MS = 500;
+const int MAX_CORRECTION_PWM = 15;
+const uint32_t TRACK_MAX_AGE_MS = 250;
+// The route is a photo-derived candidate, not an autonomous map.
+
+
+// ============================================================================
+// 2. DATA STRUCTURES AND TEST STATE
+// ============================================================================
+
+// The state machine lets HTTP requests run between sensor measurements.
+enum Stage : uint8_t { IDLE, BEFORE, MOVING, SETTLING, AFTER };
+const char* const STAGE_NAME[] = {"idle", "before", "during", "settling", "after"};
+
+struct Reading {
+    uint32_t startMs;   // Time relative to the beginning of this test
+    uint32_t endMs;
+    uint16_t mm;
+    int16_t api;
+    uint8_t status;
+    uint8_t i2c;
+    uint8_t sensor;
+    Stage stage;
+    int16_t appliedLeftPwm;   // Command at start of this measurement
+    int16_t appliedRightPwm;
+    uint8_t wallMask;        // Blocked flags after this measurement (F=1 L=2 R=4)
+};
+
+struct TestRun {
+    char label[40];
+    char direction[10];
+    int leftPwm;         // Signed PWM actually commanded to the left motor
+    int rightPwm;        // Signed PWM actually commanded to the right motor
+    int durationMs;
+    uint32_t motorStartMs;  // Offset from beginning of test
+    uint32_t motorTimeMs;   // Measured driver-enabled time, not wheel motion
+    uint32_t startedAt;
+    const char* stopReason;
+    bool motorStarted;
+    bool steeringEnabled;
+    float steeringKp;
+    int routeStep;             // 1-based, zero for a manual test
+    const char* poseResult;    // Human-confirmed, not inferred from motor time
+    int count;
+    Reading readings[MAX_ROWS];
+};
+
+// Route actions include their expected START and END poses. Rows increase south.
+// Verify every opening in the real maze before executing its step.
+struct Pose {
+    int row;
+    int col;
+    char heading;
+};
+
+struct RouteStep {
+    const char* direction;
+    Pose from;
+    Pose to;
+};
+
+const RouteStep ROUTE[] = {
+    {"forward", {0,0,'S'}, {1,0,'S'}},
+    {"left",    {1,0,'S'}, {1,0,'E'}},
+    {"forward", {1,0,'E'}, {1,1,'E'}},
+    {"forward", {1,1,'E'}, {1,2,'E'}},
+    {"right",   {1,2,'E'}, {1,2,'S'}},
+    {"forward", {1,2,'S'}, {2,2,'S'}},
+    {"left",    {2,2,'S'}, {2,2,'E'}},
+    {"forward", {2,2,'E'}, {2,3,'E'}},
+    {"left",    {2,3,'E'}, {2,3,'N'}},
+    {"forward", {2,3,'N'}, {1,3,'N'}},
+    {"right",   {1,3,'N'}, {1,3,'E'}},
+    {"forward", {1,3,'E'}, {1,4,'E'}},
+    {"right",   {1,4,'E'}, {1,4,'S'}},
+    {"forward", {1,4,'S'}, {2,4,'S'}},
+    {"forward", {2,4,'S'}, {3,4,'S'}},
+    {"forward", {3,4,'S'}, {4,4,'S'}}
+};
+const int ROUTE_COUNT = sizeof(ROUTE) / sizeof(ROUTE[0]);
+int routeIndex = 0;
+int pendingRouteTest = -1;  // Index of movement awaiting human verification
+bool routePositionSet = false;
+
+Adafruit_VL53L0X tof[SENSOR_COUNT];
+bool sensorReady[SENSOR_COUNT] = {};
+WebServer server(80);
+TestRun tests[MAX_TESTS];
+int testCount = 0;  // Includes current test; exports require IDLE
+Stage stage = IDLE;
+bool motorReady = false;
+int nextSensor = 0;
+int phaseSamples = 0;
+uint32_t nextReadMs = 0;
+uint32_t settleStartMs = 0;
+
+// Keep blocked flags across tests. Invalid ranges never clear a blocked flag.
+bool wallBlocked[SENSOR_COUNT] = {};
+Reading latest[SENSOR_COUNT] = {};
+bool latestAvailable[SENSOR_COUNT] = {};
+uint32_t lastSensorMs[SENSOR_COUNT] = {};
+int stableWallReads[SENSOR_COUNT] = {};
+int appliedLeftPwm = 0;
+int appliedRightPwm = 0;
+int movingSensorIndex = 0;
+const int MOVING_SENSOR_ORDER[] = {0, 1, 0, 2}; // Front twice as often
+
+
+// Independent software timer cuts STBY even if a ToF read is in progress.
+esp_timer_handle_t motorTimer = nullptr;
+std::atomic<bool> timerExpired(false);
+int64_t motorStartUs = 0;
+int64_t motorEndUs = 0;
+
+// Explicit declarations for functions using custom types (Arduino preprocessor).
+Reading readToF(int sensor, Stage readingStage, uint32_t testStart);
+void appendReading(TestRun& run, const Reading& reading);
+bool validReading(const Reading& reading);
+String phaseMean(const TestRun& run, Stage phase, int sensor);
+void updateWallState(Reading& reading);
+const char* blockedDirection(const TestRun& run);
+void correctForwardSteering(const TestRun& run);
+
+// ============================================================================
+// 3. MOTOR CONTROL
+// ============================================================================
+
+void setMotor(int in1, int in2, int pwmPin, int speed) {
+    digitalWrite(in1, speed > 0 ? HIGH : LOW);
+    digitalWrite(in2, speed < 0 ? HIGH : LOW);
+    ledcWrite(pwmPin, abs(speed));
+}
+
+void disableMotors() {
+    digitalWrite(STBY, LOW);
+    appliedLeftPwm = 0;
+    appliedRightPwm = 0;
+    if (motorReady) {
+        setMotor(AIN1, AIN2, PWMA, 0);
+        setMotor(BIN1, BIN2, PWMB, 0);
+    }
+}
+
+void timerCutoff(void* argument) {
+    // This callback runs in the ESP timer task, not in the web server loop.
+    (void)argument;
+    gpio_set_level((gpio_num_t)STBY, 0);
+    motorEndUs = esp_timer_get_time();
+    timerExpired.store(true, std::memory_order_release);
+}
+
+void initializeMotors() {
+    pinMode(STBY, OUTPUT);
+    digitalWrite(STBY, LOW);
+
+    const int directionPins[] = {AIN1, AIN2, BIN1, BIN2};
+    for (int pin : directionPins) {
+        pinMode(pin, OUTPUT);
+        digitalWrite(pin, LOW);
+    }
+
+    bool leftOk = ledcAttach(PWMA, PWM_FREQUENCY, PWM_BITS);
+    bool rightOk = ledcAttach(PWMB, PWM_FREQUENCY, PWM_BITS);
+
+    esp_timer_create_args_t configuration = {};
+    configuration.callback = timerCutoff;
+    configuration.dispatch_method = ESP_TIMER_TASK;
+    configuration.name = "motor_limit";
+    bool timerOk = esp_timer_create(&configuration, &motorTimer) == ESP_OK;
+
+    motorReady = leftOk && rightOk && timerOk;
+    disableMotors();
+}
+
+// ============================================================================
+// 4. TOF INITIALIZATION AND LOGGING
+// ============================================================================
+
+void initializeSensors() {
+    Wire.begin(SDA_PIN, SCL_PIN);
+    Wire.setClock(100000);
+    Wire.setTimeOut(20);
+
+    // Each module wakes at 0x29. Enable one at a time to assign addresses.
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        pinMode(XSHUT[sensor], OUTPUT);
+        digitalWrite(XSHUT[sensor], LOW);
+    }
+    delay(10);
+
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        digitalWrite(XSHUT[sensor], HIGH);
+        delay(10);
+        sensorReady[sensor] = tof[sensor].begin(ADDRESS[sensor]);
+        if (!sensorReady[sensor]) {
+            // Isolate a failed module so it does not occupy the default address.
+            digitalWrite(XSHUT[sensor], LOW);
+        }
+        Serial.printf("%s ToF: %s\n", SENSOR_NAME[sensor],
+                      sensorReady[sensor] ? "ready" : "failed");
+    }
+}
+
+Reading readToF(int sensor, Stage readingStage, uint32_t testStart) {
+    Reading reading = {};
+    reading.sensor = sensor;
+    reading.stage = readingStage;
+    reading.startMs = millis() - testStart;
+    reading.appliedLeftPwm = appliedLeftPwm;
+    reading.appliedRightPwm = appliedRightPwm;
+
+    // Sentinel values explicitly mark unavailable measurements.
+    reading.mm = 65535;
+    reading.status = 255;
+    reading.api = -999;
+    reading.i2c = 255;
+
+    if (sensorReady[sensor]) {
+        Wire.beginTransmission(ADDRESS[sensor]);
+        reading.i2c = Wire.endTransmission();
+
+        if (reading.i2c == 0) {
+            VL53L0X_RangingMeasurementData_t measurement = {};
+            measurement.RangeMilliMeter = 65535;
+            measurement.RangeStatus = 255;
+            reading.api = tof[sensor].rangingTest(&measurement, false);
+            reading.mm = measurement.RangeMilliMeter;
+            reading.status = measurement.RangeStatus;
+        }
+    }
+
+    reading.endMs = millis() - testStart;
+    return reading;
+}
+
+void appendReading(TestRun& run, const Reading& reading) {
+    if (run.count < MAX_ROWS) {
+        run.readings[run.count++] = reading;
+    }
+}
+
+bool validReading(const Reading& reading) {
+    return reading.i2c == 0 && reading.api == 0 && reading.status == 0 &&
+           reading.mm > 0 && reading.mm < 8190;
+}
+
+// Invalid values remain in the raw CSV, but are excluded from metric averages.
+String phaseMean(const TestRun& run, Stage phase, int sensor) {
+    uint32_t sum = 0;
+    int count = 0;
+    for (int i = 0; i < run.count; i++) {
+        const Reading& reading = run.readings[i];
+        if (reading.stage == phase && reading.sensor == sensor && validReading(reading)) {
+            sum += reading.mm;
+            count++;
+        }
+    }
+    return count ? String((float)sum / count, 1) : String("");
+}
+
+// ============================================================================
+// 5A. WALL BLOCKING AND OPTIONAL FORWARD STEERING
+// ============================================================================
+
+uint8_t blockedMask() {
+    return (wallBlocked[0] ? 1 : 0) | (wallBlocked[1] ? 2 : 0) |
+           (wallBlocked[2] ? 4 : 0);
+}
+
+void updateWallState(Reading& reading) {
+    int sensor = reading.sensor;
+    // Same hysteresis as the receiver, but reject invalid optical distances.
+    // A weak signal is not proof that a previously blocked path has cleared.
+    if (validReading(reading)) {
+        if (reading.mm <= STOP_MM[sensor]) wallBlocked[sensor] = true;
+        else if (reading.mm > RESUME_MM[sensor]) wallBlocked[sensor] = false;
+    }
+    // Require two consecutive valid nearby returns before tracking a wall.
+    if (validReading(reading) && reading.mm <= TRACK_WALL_MAX[sensor]) {
+        if (stableWallReads[sensor] < 2) stableWallReads[sensor]++;
+    } else {
+        stableWallReads[sensor] = 0;
+    }
+    latest[sensor] = reading;
+    latestAvailable[sensor] = true;
+    lastSensorMs[sensor] = millis();
+    reading.wallMask = blockedMask();
+}
+
+const char* blockedDirection(const TestRun& run) {
+    // Preserve the directional behavior of the original receiver: a front
+    // wall blocks forward, a left wall blocks left, a right wall blocks right.
+    // Reverse is available for recovery; there is NO rear sensor.
+    if (strcmp(run.direction, "forward") == 0 && wallBlocked[0]) return "front_blocked";
+    if (strcmp(run.direction, "left") == 0 && wallBlocked[1]) return "left_blocked";
+    if (strcmp(run.direction, "right") == 0 && wallBlocked[2]) return "right_blocked";
+    // Extra protection in forward mode: do not scrape a nearby side wall.
+    if (strcmp(run.direction, "forward") == 0 && wallBlocked[1]) return "left_blocked";
+    if (strcmp(run.direction, "forward") == 0 && wallBlocked[2]) return "right_blocked";
+    return nullptr;
+}
+
+bool usableTrackingWall(int sensor) {
+    return stableWallReads[sensor] >= 2 && latestAvailable[sensor] &&
+           millis() - lastSensorMs[sensor] <= TRACK_MAX_AGE_MS &&
+           validReading(latest[sensor]) && latest[sensor].mm <= TRACK_WALL_MAX[sensor];
+}
+
+void correctForwardSteering(const TestRun& run) {
+    // Positive error means too far right: reduce left PWM and increase right.
+    // Side readings are estimates of lateral error, not direct heading data.
+    float error = 0;
+    int walls = 0;
+    if (usableTrackingWall(1)) {
+        error += (float)latest[1].mm - TARGET_LEFT_MM;
+        walls++;
+    }
+    if (usableTrackingWall(2)) {
+        error += TARGET_RIGHT_MM - (float)latest[2].mm;
+        walls++;
+    }
+    // When no side reference exists, return to the operator's base PWM.
+    float meanError = walls ? error / walls : 0.0f;
+    if (fabsf(meanError) <= STEERING_DEADBAND_MM) meanError = 0.0f;
+    int correction = (int)roundf(run.steeringKp * meanError);
+    correction = constrain(correction, -MAX_CORRECTION_PWM, MAX_CORRECTION_PWM);
+    appliedLeftPwm = constrain(run.leftPwm - correction, 0, MAX_PWM);
+    appliedRightPwm = constrain(run.rightPwm + correction, 0, MAX_PWM);
+    // Never enable STBY here: the independent cutoff may already have fired.
+    setMotor(AIN1, AIN2, PWMA, appliedLeftPwm);
+    setMotor(BIN1, BIN2, PWMB, appliedRightPwm);
+}
+
+// ============================================================================
+// 5. TEST EXECUTION STATE MACHINE
+// ============================================================================
+
+void startPhase(Stage newStage) {
+    stage = newStage;
+    nextSensor = 0;
+    phaseSamples = 0;
+    nextReadMs = millis();
+}
+
+void finishTest() {
+    disableMotors();
+    stage = IDLE;
+}
+
+void startMovement() {
+    TestRun& run = tests[testCount - 1];
+    timerExpired.store(false, std::memory_order_relaxed);
+
+    // Reject only an already detected nearby obstacle, not weak/no-range data.
+    const char* blocked = blockedDirection(run);
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        if (!latestAvailable[sensor] || latest[sensor].api != 0 || latest[sensor].i2c != 0) {
+            blocked = "sensor_error";
+        }
+    }
+    if (blocked) {
+        run.stopReason = blocked;
+        settleStartMs = millis();
+        stage = SETTLING;
+        return;
+    }
+
+    // Configure direction and PWM while the bridge is disabled.
+    digitalWrite(STBY, LOW);
+    setMotor(AIN1, AIN2, PWMA, run.leftPwm);
+    setMotor(BIN1, BIN2, PWMB, run.rightPwm);
+    appliedLeftPwm = run.leftPwm;
+    appliedRightPwm = run.rightPwm;
+    movingSensorIndex = 0;
+
+    // A weak front return does not prevent supervised movement.
+    motorStartUs = esp_timer_get_time();
+    run.motorStartMs = millis() - run.startedAt;
+    digitalWrite(STBY, HIGH);
+
+    if (esp_timer_start_once(motorTimer, (uint64_t)run.durationMs * 1000) != ESP_OK) {
+        disableMotors();
+        run.motorTimeMs = (uint32_t)((esp_timer_get_time() - motorStartUs) / 1000);
+        run.stopReason = "timer_error";
+        settleStartMs = millis();
+        stage = SETTLING;
+        return;
+    }
+
+    run.motorStarted = true;
+    startPhase(MOVING);
+}
+
+void stopMovement(const char* reason) {
+    TestRun& run = tests[testCount - 1];
+    disableMotors();
+    esp_timer_stop(motorTimer);  // Harmless if the one-shot already expired.
+
+    int64_t endUs = esp_timer_get_time();
+    if (timerExpired.load(std::memory_order_acquire)) {
+        endUs = motorEndUs;
+        reason = "timed";
+    }
+    run.motorTimeMs = (uint32_t)((endUs - motorStartUs) / 1000);
+    run.stopReason = reason;
+    settleStartMs = millis();
+    stage = SETTLING;
+}
+
+void cancelTest() {
+    if (stage == MOVING) {
+        stopMovement("web_stop");
+    } else if (stage == BEFORE) {
+        tests[testCount - 1].stopReason = "cancelled_before_motion";
+        finishTest();
+    }
+}
+
+void updateTest() {
+    if (stage == IDLE) return;
+    TestRun& run = tests[testCount - 1];
+
+    // The independent timer may already have disabled the driver.
+    if (stage == MOVING && timerExpired.load(std::memory_order_acquire)) {
+        stopMovement("timed");
+        return;
+    }
+    if (stage == MOVING &&
+        esp_timer_get_time() - motorStartUs >= (int64_t)run.durationMs * 1000) {
+        stopMovement("elapsed_limit");
+        return;
+    }
+    if (stage == SETTLING) {
+        if (millis() - settleStartMs >= SETTLE_MS) startPhase(AFTER);
+        return;
+    }
+    if ((int32_t)(millis() - nextReadMs) < 0) return;
+
+    // Read ONE sensor per iteration so HTTP can be serviced between reads.
+    // Readings that span motor cutoff retain their actual start/end timestamps.
+    int sensor = nextSensor;
+    if (stage == MOVING) {
+        sensor = MOVING_SENSOR_ORDER[movingSensorIndex];
+        movingSensorIndex = (movingSensorIndex + 1) % 4;
+    }
+    Reading reading = readToF(sensor, stage, run.startedAt);
+    updateWallState(reading);
+    appendReading(run, reading);
+    nextSensor = (nextSensor + 1) % SENSOR_COUNT;
+    phaseSamples++;
+    nextReadMs = millis() + (stage == MOVING ? 0 : SAMPLE_GAP_MS);
+
+    if (stage == MOVING) {
+        if (timerExpired.load(std::memory_order_acquire)) {
+            stopMovement("timed");
+            return;
+        }
+        // Communication failure is different from a weak optical return.
+        if (reading.api != 0 || reading.i2c != 0) {
+            stopMovement("sensor_error");
+            return;
+        }
+        const char* blocked = blockedDirection(run);
+        if (blocked) {
+            stopMovement(blocked);
+            return;
+        }
+        if (run.steeringEnabled && strcmp(run.direction, "forward") == 0) {
+            correctForwardSteering(run);
+        }
+    }
+
+    if (stage == BEFORE && phaseSamples >= STATIC_SAMPLES * SENSOR_COUNT) {
+        if (run.durationMs == 0) {
+            run.stopReason = "stationary";
+            finishTest();
+        } else {
+            startMovement();
+        }
+    } else if (stage == AFTER && phaseSamples >= STATIC_SAMPLES * SENSOR_COUNT) {
+        finishTest();
+    }
+}
+
+// ============================================================================
+// 6. CSV DOWNLOADS
+// ============================================================================
+
+void beginCSV(const char* filename) {
+    server.sendHeader("Content-Disposition", String("attachment; filename=") + filename);
+    server.sendHeader("Cache-Control", "no-store");
+    server.setContentLength(CONTENT_LENGTH_UNKNOWN);
+    server.send(200, "text/csv", "");
+}
+
+void exportRaw() {
+    if (stage != IDLE) {
+        server.send(409, "text/plain", "Wait for the current test to finish.");
+        return;
+    }
+    beginCSV("droid_raw.csv");
+    server.sendContent("test_id,label,direction,left_pwm,right_pwm,requested_ms,motor_start_ms,motor_time_ms,stop_reason,phase,sensor,start_ms,end_ms,mm,status,api,i2c,steering_enabled,applied_left_pwm,applied_right_pwm,wall_mask,route_step,pose_result,steering_kp\n");
+
+    for (int t = 0; t < testCount; t++) {
+        const TestRun& run = tests[t];
+        String chunk;
+        chunk.reserve(1024);
+        for (int i = 0; i < run.count; i++) {
+            const Reading& r = run.readings[i];
+            char row[320];
+            snprintf(row, sizeof(row), "%d,%s,%s,%d,%d,%d,%lu,%lu,%s,%s,%s,%lu,%lu,%u,%u,%d,%u,%d,%d,%d,%u,%d,%s,%.2f\n",
+                     t + 1, run.label, run.direction, run.leftPwm, run.rightPwm,
+                     run.durationMs, (unsigned long)run.motorStartMs,
+                     (unsigned long)run.motorTimeMs, run.stopReason,
+                     STAGE_NAME[r.stage], SENSOR_NAME[r.sensor],
+                     (unsigned long)r.startMs, (unsigned long)r.endMs,
+                     (unsigned)r.mm, (unsigned)r.status, (int)r.api, (unsigned)r.i2c,
+                     (int)run.steeringEnabled, (int)r.appliedLeftPwm,
+                     (int)r.appliedRightPwm, (unsigned)r.wallMask,
+                     run.routeStep, run.poseResult, run.steeringKp);
+            chunk += row;
+            if (chunk.length() >= 800) {
+                server.sendContent(chunk);
+                chunk = "";
+            }
+        }
+        if (chunk.length()) server.sendContent(chunk);
+    }
+    server.sendContent("");
+}
+
+void exportSummary() {
+    if (stage != IDLE) {
+        server.send(409, "text/plain", "Wait for the current test to finish.");
+        return;
+    }
+    beginCSV("droid_summary.csv");
+    server.sendContent("test_id,label,direction,left_pwm,right_pwm,requested_ms,motor_started,motor_start_ms,motor_time_ms,stop_reason,front_before_mm,left_before_mm,right_before_mm,front_after_mm,left_after_mm,right_after_mm,reading_count,steering_enabled,route_step,pose_result,steering_kp\n");
+
+    for (int t = 0; t < testCount; t++) {
+        const TestRun& run = tests[t];
+        char prefix[180];
+        snprintf(prefix, sizeof(prefix), "%d,%s,%s,%d,%d,%d,%d,%lu,%lu,%s",
+                 t + 1, run.label, run.direction, run.leftPwm, run.rightPwm,
+                 run.durationMs, (int)run.motorStarted, (unsigned long)run.motorStartMs,
+                 (unsigned long)run.motorTimeMs, run.stopReason);
+        String row = prefix;
+        for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+            row += ',';
+            row += phaseMean(run, BEFORE, sensor);
+        }
+        for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+            row += ',';
+            row += phaseMean(run, AFTER, sensor);
+        }
+        row += ',';
+        row += String(run.count);
+        row += ',';
+        row += String((int)run.steeringEnabled);
+        row += ',';
+        row += String(run.routeStep);
+        row += ',';
+        row += run.poseResult;
+        row += ',';
+        row += String(run.steeringKp, 2);
+        row += '\n';
+        server.sendContent(row);
+    }
+    server.sendContent("");
+}
+
+// ============================================================================
+// 7. WEBPAGE (HTML, CSS, JAVASCRIPT)
+// ============================================================================
+
+const char PAGE[] PROGMEM = R"WEB(
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Droid Guided Maze Test</title>
+  <style>
+    body { font: 16px system-ui, sans-serif; background: #f3f5f7; color: #17212b;
+           max-width: 680px; margin: 24px auto; padding: 0 16px; }
+    section { background: white; border: 1px solid #ccd4dd; border-radius: 10px;
+              padding: 16px; margin-bottom: 16px; }
+    label { display: block; margin: 10px 0; }
+    input { width: 105px; padding: 8px; font: inherit; }
+    #label { width: min(250px, 70%); }
+    button, a.download { display: inline-block; padding: 12px; font: inherit;
+      border: 1px solid #54667a; background: white; border-radius: 7px;
+      color: #17212b; text-decoration: none; cursor: pointer; text-align: center; }
+    button:disabled { opacity: .45; cursor: not-allowed; }
+    .pad { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px;
+           max-width: 420px; margin: 16px auto; }
+    .move { background: #233f5d; color: white; }
+    .stop { background: #a62424; color: white; }
+    #state, #message, #last { white-space: pre-wrap; overflow-wrap: anywhere; }
+    small { color: #54667a; }
+  </style>
+</head>
+<body>
+  <h1>Droid Guided Maze Test</h1>
+  <p>Choose direction, PWM and duration. No arming. Nearby walls block the corresponding movement.</p>
+  <section>
+    <h2>Guided maze route</h2>
+    <p>Place the droid at the displayed starting pose and check the next opening.
+       The route is a candidate from the photo; each move requires your command.</p>
+    <div id="routeMap" style="max-width:340px;margin:auto"></div>
+    <p id="routeState">Connecting...</p>
+    <label>Forward tile time (ms) <input id="tileMs" type="number" min="50" max="3000" value="1300"></label>
+    <label>Left turn time (ms) <input id="leftMs" type="number" min="50" max="3000" value="500"></label>
+    <label>Right turn time (ms) <input id="rightMs" type="number" min="50" max="3000" value="500"></label>
+    <label>Turn PWM left <input id="turnLeft" type="number" min="1" max="180" value="120"></label>
+    <label>Turn PWM right <input id="turnRight" type="number" min="1" max="180" value="130"></label>
+    <label>Starting pose / step <select id="routeSelect"></select></label>
+    <button id="setPose" class="action" onclick="setRoutePose()">Set physically verified starting pose</button>
+    <button id="nextStep" class="move action" onclick="nextRouteStep()">Run next step</button>
+    <p>After motion, check the center and heading before advancing:</p>
+    <button id="confirmPose" class="action" onclick="markPose('confirmed')">Correct pose — advance</button>
+    <button id="correctPose" class="action" onclick="markPose('corrected')">Manually corrected pose — advance</button>
+    <button id="retryPose" class="action" onclick="markPose('retry')">Returned to previous pose — retry</button>
+    <p><small>Manual direction buttons below remain available for recovery. No next step runs automatically.</small></p>
+  </section>
+  <section>
+    <h2>Manual tests / recovery</h2>
+    <label>Test name <input id="label" value="test_1" maxlength="39"></label>
+    <label>Duration (ms) <input id="ms" type="number" min="50" max="3000" value="1300"></label>
+    <label>Left PWM <input id="left" type="number" min="0" max="180" value="120"></label>
+    <label>Right PWM <input id="right" type="number" min="0" max="180" value="130"></label>
+    <label><input id="steering" type="checkbox" checked style="width:auto"> Forward wall steering</label>
+    <label>Steering gain <input id="gain" type="number" min="0" max="0.8" step="0.05" value="0.35"></label>
+    <button class="action" onclick="el('ms').value=1300">Set tile time (1300 ms)</button>
+    <button class="action" onclick="el('ms').value=500">Set 90° turn time (500 ms)</button>
+    <div class="pad">
+      <span></span><button class="move action" onclick="start('forward')">↑ Forward</button><span></span>
+      <button class="move action" onclick="start('left')">↶ Left</button>
+      <button class="stop" onclick="requestStop()">STOP</button>
+      <button class="move action" onclick="start('right')">Right ↷</button>
+      <span></span><button class="move action" onclick="start('backward')">↓ Back</button><span></span>
+    </div>
+    <button class="action" onclick="start('scan')">Stationary scan</button>
+    <button class="action" onclick="resetAfterReposition()">Repositioned — reset wall flags</button>
+    <p><small>Use reset only after manually repositioning the stopped droid and checking clearance.
+    It preserves logs. New measurements can block movement again.</small></p>
+    <p id="message"></p>
+    <p id="state">Connecting...</p>
+    <small>Three readings per sensor before and after movement. During movement the sensors are read in sequence. STOP is best-effort over Wi-Fi; keep a physical cutoff accessible.</small>
+  </section>
+  <section>
+    <h2>Latest test</h2>
+    <div id="last">No results yet.</div>
+  </section>
+  <section>
+    <h2>Download logs</h2>
+    <a class="download" href="/raw.csv">Raw CSV</a>
+    <a class="download" href="/summary.csv">Summary CSV</a>
+    <button class="action" onclick="clearLogs()">Clear logs</button>
+    <p><small>Download before powering off. Logs are stored in RAM.</small></p>
+  </section>
+  <script>
+    const el = id => document.getElementById(id);
+    let pending = false;
+    let busy = true;
+    let route = [];
+    let routeIndex = 0;
+    let routePending = false;
+    let routeReady = false;
+
+    function poseText(p) {
+      return `(${p[0]},${p[1]}) ${p[2]}`;
+    }
+
+    function drawRoute() {
+      if (!route.length) return;
+      let svg = '<svg viewBox="0 0 310 310" width="100%" xmlns="http://www.w3.org/2000/svg">';
+      for (let r = 0; r < 5; r++) {
+        for (let c = 0; c < 5; c++) {
+          svg += `<rect x="${5+c*60}" y="${5+r*60}" width="60" height="60" fill="#f4f6f8" stroke="#bdc6ce"/>`;
+          svg += `<text x="${35+c*60}" y="${23+r*60}" text-anchor="middle" font-size="11">${r},${c}</text>`;
+        }
+      }
+      for (const step of route) {
+        const a = step.from, b = step.to;
+        svg += `<path d="M${35+a[1]*60} ${35+a[0]*60} L${35+b[1]*60} ${35+b[0]*60}" stroke="#16804a" stroke-width="3" stroke-dasharray="5 3"/>`;
+      }
+      const p = routeIndex < route.length ? route[routeIndex].from : route[route.length-1].to;
+      const angle = {N:0,E:90,S:180,W:270}[p[2]];
+      svg += `<g transform="translate(${35+p[1]*60} ${35+p[0]*60}) rotate(${angle})"><rect x="-13" y="-16" width="26" height="32" rx="3" fill="#244364"/><path d="M-6 -5 L0 -12 L6 -5" stroke="white" stroke-width="2" fill="none"/></g></svg>`;
+      el('routeMap').innerHTML = svg;
+    }
+
+    async function loadRoute() {
+      const response = await fetch('/route', {cache:'no-store'});
+      route = await response.json();
+      route.forEach((step, i) => {
+        const option = document.createElement('option');
+        option.value = i;
+        option.textContent = `${i+1}: ${poseText(step.from)}`;
+        el('routeSelect').appendChild(option);
+      });
+      drawRoute();
+    }
+
+    async function routePost(path, values) {
+      if (pending || busy) return;
+      pending = true;
+      updateButtons();
+      try { await post(path, values); }
+      catch (error) { el('message').textContent = error.message; }
+      finally { pending = false; await refresh(); }
+    }
+
+    async function setRoutePose() {
+      if (!confirm('Droid physically at the selected center and heading, with clear surroundings?')) return;
+      await routePost('/route/position', {index:el('routeSelect').value});
+    }
+
+    async function nextRouteStep() {
+      if (!routeReady || routePending || routeIndex >= route.length) return;
+      const step = route[routeIndex];
+      const isForward = step.direction === 'forward';
+      await routePost('/route/next', {
+        ms: isForward ? el('tileMs').value : el(step.direction==='left'?'leftMs':'rightMs').value,
+        left: el(isForward?'left':'turnLeft').value,
+        right: el(isForward?'right':'turnRight').value,
+        steering: el('steering').checked ? '1' : '0', gain: el('gain').value
+      });
+    }
+
+    async function markPose(result) {
+      if (!routePending) return;
+      const message = result === 'retry' ? 'Droid physically returned to the previous center and heading?' : 'Droid at the expected destination center and heading?';
+      if (!confirm(message)) return;
+      await routePost('/route/result', {result});
+    }
+
+    function updateButtons() {
+      document.querySelectorAll('.action').forEach(button => {
+        button.disabled = pending || busy;
+      });
+      el('setPose').disabled = pending || busy || routePending;
+      el('nextStep').disabled = pending || busy || routePending || !routeReady || routeIndex >= route.length;
+      ['confirmPose','correctPose','retryPose'].forEach(id => {
+        el(id).disabled = pending || busy || !routePending;
+      });
+    }
+
+    async function post(path, values = {}) {
+      const response = await fetch(path, {
+        method: 'POST', body: new URLSearchParams(values), cache: 'no-store'
+      });
+      const message = await response.text();
+      el('message').textContent = message;
+      if (!response.ok) throw new Error(message);
+    }
+
+    async function start(direction) {
+      if (pending || busy) return;
+      pending = true;
+      updateButtons();
+      try {
+        await post('/test', { label: el('label').value, direction,
+          ms: el('ms').value, left: el('left').value, right: el('right').value,
+          steering: el('steering').checked ? '1' : '0', gain: el('gain').value });
+        busy = true;
+      } catch (error) { el('message').textContent = error.message; }
+      finally { pending = false; updateButtons(); refresh(); }
+    }
+
+    async function requestStop() {
+      try { await post('/stop'); }
+      catch (error) { el('message').textContent = error.message; }
+    }
+
+    async function resetAfterReposition() {
+      if (pending || busy) return;
+      if (!confirm('Droid stopped and manually repositioned? Confirm physical clearance before resetting wall flags.')) return;
+      pending = true;
+      updateButtons();
+      try { await post('/reposition'); }
+      catch (error) { el('message').textContent = error.message; }
+      finally { pending = false; await refresh(); }
+    }
+
+    async function clearLogs() {
+      if (!confirm('Erase all recorded tests?')) return;
+      try { await post('/clear'); }
+      catch (error) { el('message').textContent = error.message; }
+      refresh();
+    }
+
+    async function refresh() {
+      try {
+        const response = await fetch('/status', {cache: 'no-store'});
+        const data = await response.json();
+        busy = data.busy;
+        el('state').textContent = data.state;
+        el('last').textContent = data.last;
+        routeIndex = data.routeIndex;
+        routePending = data.routePending;
+        routeReady = data.routeReady;
+        const step = route[routeIndex];
+        el('routeState').textContent = !routeReady ? 'Set the actual starting pose first.' :
+          !step ? 'Route complete.' :
+          `Step ${routeIndex+1}/${route.length}: ${step.direction} | ${poseText(step.from)} → ${poseText(step.to)}` +
+          (routePending ? ' | Awaiting pose verification' : '');
+        drawRoute();
+      } catch (error) {
+        busy = true;
+        el('state').textContent = 'Connection lost. Reconnect to Droid-Calibrate.';
+      }
+      updateButtons();
+    }
+    // Avoid accumulating polling requests while a previous request is pending.
+    async function poll() { await refresh(); setTimeout(poll, 500); }
+    updateButtons();
+    loadRoute().then(poll).catch(error => { el('state').textContent = error.message; });
+  </script>
+</body>
+</html>
+)WEB";
+
+// ============================================================================
+// 8. HTTP HANDLERS
+// ============================================================================
+
+// Accept only simple names so they can be safely included in CSV and JSON.
+bool validLabel(const String& label) {
+    if (label.length() == 0 || label.length() >= 40) return false;
+    for (unsigned int i = 0; i < label.length(); i++) {
+        char c = label[i];
+        if (!((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') ||
+              (c >= '0' && c <= '9') || c == '_' || c == '-')) return false;
+    }
+    return true;
+}
+
+bool parseNumber(const String& input, int minimum, int maximum, int& output) {
+    if (input.length() == 0 || input.length() > 5) return false;
+    for (unsigned int i = 0; i < input.length(); i++) {
+        if (input[i] < '0' || input[i] > '9') return false;
+    }
+    long number = input.toInt();
+    if (number < minimum || number > maximum) return false;
+    output = (int)number;
+    return true;
+}
+
+void beginTestRequest(bool guided) {
+    if (stage != IDLE || testCount >= MAX_TESTS) {
+        server.send(409, "text/plain", "Test active or storage full. Download logs before clearing.");
+        return;
+    }
+    String label = server.arg("label");
+    String direction = server.arg("direction");
+    if (guided) {
+        if (!routePositionSet || pendingRouteTest >= 0 || routeIndex >= ROUTE_COUNT) {
+            server.send(409, "text/plain", "Set position or verify previous step first.");
+            return;
+        }
+        const RouteStep& step = ROUTE[routeIndex];
+        direction = step.direction;
+        char generated[40];
+        snprintf(generated, sizeof(generated), "s%02d_r%dc%d%c_r%dc%d%c",
+                 routeIndex + 1, step.from.row, step.from.col, step.from.heading,
+                 step.to.row, step.to.col, step.to.heading);
+        label = generated;
+    }
+
+    if (!validLabel(label)) {
+        server.send(400, "text/plain", "Use a test name containing letters, numbers, _ or -.");
+        return;
+    }
+
+    int duration = 0, left = 0, right = 0;
+    if (direction != "scan") {
+        if (!motorReady) {
+            server.send(503, "text/plain", "Motor PWM or cutoff timer failed to initialize.");
+            return;
+        }
+        if (!parseNumber(server.arg("ms"), MIN_DURATION_MS, MAX_DURATION_MS, duration) ||
+            !parseNumber(server.arg("left"), 0, MAX_PWM, left) ||
+            !parseNumber(server.arg("right"), 0, MAX_PWM, right)) {
+            server.send(400, "text/plain", "Duration 50-3000 ms; PWM 0-180.");
+            return;
+        }
+
+        if (left == 0 && right == 0) {
+            server.send(400, "text/plain", "Set at least one motor PWM above zero.");
+            return;
+        }
+
+        // Same motor polarities and pivot directions as the original receiver.
+        if (direction == "backward") { left = -left; right = -right; }
+        else if (direction == "left") { left = -left; }
+        else if (direction == "right") { right = -right; }
+        else if (direction != "forward") {
+            server.send(400, "text/plain", "Unknown direction.");
+            return;
+        }
+    }
+
+    // Validate the full gain string; reject malformed and non-finite values.
+    float gain = DEFAULT_STEERING_KP;
+    if (server.hasArg("gain")) {
+        String gainText = server.arg("gain");
+        char* end = nullptr;
+        gain = strtof(gainText.c_str(), &end);
+        if (end == gainText.c_str() || *end != '\0' || !isfinite(gain) || gain < 0 || gain > 0.8f) {
+            server.send(400, "text/plain", "Steering gain must be 0 to 0.8.");
+            return;
+        }
+    }
+    TestRun& run = tests[testCount++];
+    memset(&run, 0, sizeof(run));
+    label.toCharArray(run.label, sizeof(run.label));
+    direction.toCharArray(run.direction, sizeof(run.direction));
+    run.leftPwm = left;
+    run.rightPwm = right;
+    run.durationMs = duration;
+    run.steeringEnabled = direction == "forward" && left > 0 && right > 0 && server.arg("steering") == "1";
+    run.steeringKp = gain;
+    run.routeStep = guided ? routeIndex + 1 : 0;
+    run.poseResult = guided ? "pending" : "manual";
+    if (guided) pendingRouteTest = testCount - 1;
+    else if (direction != "scan" && pendingRouteTest < 0) routePositionSet = false;
+    // Clear stale steering samples; the BEFORE scan supplies current data.
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        latestAvailable[sensor] = false;
+        stableWallReads[sensor] = 0;
+    }
+    run.startedAt = millis();
+    run.stopReason = "in_progress";
+    startPhase(BEFORE);
+    server.send(200, "text/plain", String("Started test ") + testCount + ": " + label);
+}
+
+void handleTest() { beginTestRequest(false); }
+void handleRouteNext() { beginTestRequest(true); }
+
+// Report only the candidate route; no wall inference or automatic movement.
+String poseJson(int row, int col, char heading) {
+    return String("[") + row + "," + col + ",\"" + heading + "\"]";
+}
+
+void handleRoute() {
+    String json = "[";
+    for (int i = 0; i < ROUTE_COUNT; i++) {
+        const RouteStep& step = ROUTE[i];
+        if (i) json += ',';
+        json += String("{\"direction\":\"") + step.direction + "\",\"from\":" +
+                poseJson(step.from.row, step.from.col, step.from.heading) + ",\"to\":" +
+                poseJson(step.to.row, step.to.col, step.to.heading) + "}";
+    }
+    json += ']';
+    server.send(200, "application/json", json);
+}
+
+void resetPoseFlags() {
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        wallBlocked[sensor] = false;
+        latestAvailable[sensor] = false;
+        stableWallReads[sensor] = 0;
+    }
+}
+
+void handleRoutePosition() {
+    int index;
+    if (stage != IDLE || pendingRouteTest >= 0) {
+        server.send(409, "text/plain", "Finish or verify the active step first.");
+        return;
+    }
+    if (!parseNumber(server.arg("index"), 0, ROUTE_COUNT - 1, index)) {
+        server.send(400, "text/plain", "Invalid route step.");
+        return;
+    }
+    routeIndex = index;
+    routePositionSet = true;
+    resetPoseFlags();
+    server.send(200, "text/plain", "Starting pose set by operator. No movement started.");
+}
+
+void handleRouteResult() {
+    if (stage != IDLE || pendingRouteTest < 0) {
+        server.send(409, "text/plain", "Wait for a guided step to finish.");
+        return;
+    }
+    String result = server.arg("result");
+    TestRun& run = tests[pendingRouteTest];
+    if (result == "confirmed" || result == "corrected") {
+        run.poseResult = result == "confirmed" ? "confirmed" : "corrected";
+        // Rotation changes which physical wall each sensor faces. Clear stale
+        // flags only after the operator verifies the new pose; fresh scans
+        // can block again. A manually corrected pose also invalidates old flags.
+        if (strcmp(run.direction, "forward") != 0 || result == "corrected") resetPoseFlags();
+        routeIndex++;
+    } else if (result == "retry") {
+        run.poseResult = "retry";
+        // Operator asserts the droid has been returned to its previous pose.
+        resetPoseFlags();
+    } else {
+        server.send(400, "text/plain", "Unknown pose result.");
+        return;
+    }
+    pendingRouteTest = -1;
+    server.send(200, "text/plain", "Pose result saved. No automatic movement.");
+}
+
+void handleStatus() {
+    String state = String(STAGE_NAME[stage]) + " | " + testCount + "/" + MAX_TESTS + " tests";
+    state += motorReady ? " | motors ready" : " | motor init failed";
+    state += " | ToF F/L/R: ";
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+        if (i) state += '/';
+        state += sensorReady[i] ? "OK" : "FAIL";
+    }
+    state += " | blocked F/L/R: ";
+    for (int i = 0; i < SENSOR_COUNT; i++) {
+        if (i) state += '/';
+        state += wallBlocked[i] ? "YES" : "no";
+    }
+    String last = "No results yet.";
+    if (testCount) {
+        const TestRun& run = tests[testCount - 1];
+        last = String("#") + testCount + " " + run.label + " / " + run.direction;
+        last += "\\nMotor time: ";
+        last += run.motorTimeMs;
+        last += " ms | ";
+        last += run.stopReason;
+        last += "\\nSteering: ";
+        last += run.steeringEnabled ? "on" : "off";
+        last += "\\nReadings: ";
+        last += run.count;
+        for (int i = 0; i < SENSOR_COUNT; i++) {
+            String before = phaseMean(run, BEFORE, i);
+            String after = phaseMean(run, AFTER, i);
+            last += "\\n";
+            last += SENSOR_NAME[i];
+            last += ": ";
+            last += before.length() ? before : "invalid/none";
+            last += " -> ";
+            last += after.length() ? after : "invalid/none";
+            last += " mm";
+        }
+    }
+    // Labels are restricted and all other strings are fixed; newline escaped.
+    String json = String("{\"busy\":") + (stage == IDLE ? "false" : "true") +
+                  ",\"state\":\"" + state + "\",\"last\":\"" + last + "\",\"routeIndex\":" + routeIndex +
+                  ",\"routePending\":" + (pendingRouteTest >= 0 ? "true" : "false") +
+                  ",\"routeReady\":" + (routePositionSet ? "true" : "false") + "}";
+    server.sendHeader("Cache-Control", "no-store");
+    server.send(200, "application/json", json);
+}
+
+void handleStop() {
+    cancelTest();
+    server.send(200, "text/plain", "Stop requested. Motors disabled if moving.");
+}
+
+// Manual calibration only: a human has moved the robot to a new pose.
+// Old wall flags no longer describe that pose. Never reset while a test
+// is active; the next test still performs its fresh BEFORE sensor scan.
+void handleReposition() {
+    if (stage != IDLE) {
+        server.send(409, "text/plain", "Cannot reset wall flags during a test.");
+        return;
+    }
+
+    disableMotors();
+    for (int sensor = 0; sensor < SENSOR_COUNT; sensor++) {
+        wallBlocked[sensor] = false;
+        latestAvailable[sensor] = false;
+    }
+
+    // Do not erase measurements or initiate motor movement.
+    server.send(200, "text/plain",
+                "Wall flags reset after manual repositioning. Logs retained.");
+}
+
+void handleClear() {
+    if (stage != IDLE) {
+        server.send(409, "text/plain", "Cannot clear during a test.");
+        return;
+    }
+    if (pendingRouteTest >= 0) {
+        server.send(409, "text/plain", "Verify the pending route step before clearing logs.");
+        return;
+    }
+    testCount = 0;
+    server.send(200, "text/plain", "Logs cleared; route position retained.");
+}
+
+// ============================================================================
+// 9. ARDUINO ENTRY POINTS
+// ============================================================================
+
+void setup() {
+    // Disable the motor bridge before initializing any other peripheral.
+    initializeMotors();
+    Serial.begin(115200);
+    initializeSensors();
+
+    WiFi.mode(WIFI_AP);
+    if (!WiFi.softAP(AP_NAME, AP_PASSWORD)) {
+        Serial.println("Wi-Fi AP failed. Motors remain disabled.");
+        return;
+    }
+    server.on("/", HTTP_GET, []() { server.send_P(200, "text/html", PAGE); });
+    server.on("/test", HTTP_POST, handleTest);
+    server.on("/route", HTTP_GET, handleRoute);
+    server.on("/route/position", HTTP_POST, handleRoutePosition);
+    server.on("/route/next", HTTP_POST, handleRouteNext);
+    server.on("/route/result", HTTP_POST, handleRouteResult);
+    server.on("/stop", HTTP_POST, handleStop);
+    server.on("/status", HTTP_GET, handleStatus);
+    server.on("/clear", HTTP_POST, handleClear);
+    server.on("/reposition", HTTP_POST, handleReposition);
+    server.on("/raw.csv", HTTP_GET, exportRaw);
+    server.on("/summary.csv", HTTP_GET, exportSummary);
+    server.begin();
+    Serial.print("Open http://");
+    Serial.println(WiFi.softAPIP());
+}
+
+void loop() {
+    server.handleClient();
+    updateTest();
+    delay(1);
+}
