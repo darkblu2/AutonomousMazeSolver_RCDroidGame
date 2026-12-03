@@ -1,0 +1,36 @@
+# Mouse Droid – Game Audio Integration
+
+## Wiring
+- Buzzer: GPIO 1 and GND
+- Potentiometer pin 1: GND
+- Potentiometer pin 2 (wiper): GPIO 2
+- Potentiometer pin 3: 3.3V
+- Onboard RGB LED: GPIO 38
+
+## Audio requirements
+- Only Star Wars-inspired droid communication sounds and victory music.
+- No Sith or Jedi melodies.
+- All sounds controlled by the potentiometer in real time.
+- No fixed PWM volume or fallback volume.
+- Nonblocking sound playback using millis().
+- Separate PWM timers for motors and buzzer.
+- RGB lighting synchronized with sound effects.
+- Higher-priority sounds can interrupt lower-priority sounds.
+- Prevent repetitive wall collision sounds.
+
+## Sounds to implement
+- Startup: Droid awakening and communication.
+- Gem collected: Happy ascending chirps.
+- Wall collision: Short distressed chirps.
+- Burning tile: Descending warning chirps.
+- Icy tile: Rapid ascending chirps.
+- Exit reached without all gems: Disappointed droid sound.
+- Exit reached with all gems: Confirmation chirps.
+- Mission successful: Victory melody.
+- Game reset: Short shutdown chirps.
+
+## Code changes
+1. Add sound arrays and audio functions before the motor control section.
+2. Modify motor PWM initialization in setup() to separate motor and buzzer timers.
+3. Add requestSound() calls to existing game event functions.
+4. Call updateGameAudio() inside
