@@ -1,5 +1,6 @@
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <Wire.h>
 #include <string.h>
 #include "driver/gpio.h"
@@ -12,24 +13,30 @@ const char *AP_SSID = "ESP32-Nav";
 const char *AP_PASS = "12345678";
 WiFiServer server(80);
 
-// Receiver MAC (motor board) from the motor board's Serial Monitor
-uint8_t receiverMAC[] = {0x1C, 0xDB, 0xD4, 0x9C, 0x2D, 0x9C};
+// Wi-Fi / ESP-NOW settings (slide 35 style)
+// The nav board hosts the web access point and also sends ESP-NOW, so it runs both modes.
+#define ESPNOW_WIFI_MODE WIFI_AP_STA
+#define ESPNOW_WIFI_CHANNEL 1
+
+// Motor board MAC (raw bytes used by esp_now_send and esp_now_add_peer)
+uint8_t receiverMAC[6] = {0x1C, 0xDB, 0xD4, 0x9C, 0x2D, 0x9C};
 
 // Packet tags from the motor board
 const uint8_t DIST_PACKET_TAG = 0xA0;
 const uint8_t COLOR_PACKET_TAG = 0xC0;
 const uint8_t SCORE_PACKET_TAG = 0xB0;
+const uint8_t STATS_PACKET_TAG = 0xB1;       // bumps, gems and exit state
 const uint8_t SIDE_PACKET_TAG = 0xE0;        // left/right distances and blocked flags
 const uint8_t CODE_OK_TAG = 0xD0;            // sent to the motor board when the code is correct
+const uint8_t GEM_PACKET_TAG = 0xB2;         // a gem was collected: gem index and total
 const uint16_t STOP_DIST_MM = 40;            // no forward at or below this distance
 const unsigned long DIST_MAX_AGE_MS = 1000;  // older reading counts as missing
 const unsigned long STATUS_MS = 1000;        // status line once per second
 
-// ---- Display: software SPI, RES not wired ----
-// cs = 4, dc = 5, mosi = 6 (SDA label), sclk = 7 (SCL label), rst = -1
-Adafruit_ST7789 tft(4, 5, 6, 7, -1);
+// Display
+Adafruit_ST7789 tft(35, 42, 41, 40, 36);
 
-// ---- Keypad: MPR121 on I2C ----
+// Keypad
 #define KEYPAD_SDA 8
 #define KEYPAD_SCL 9
 #define KEYPAD_ADDR 0x5A
@@ -40,22 +47,34 @@ bool keypadOK = false;
 uint8_t stableCount[12] = {0};   // consecutive reads each pad has been touched
 uint16_t reported = 0;           // pads already reported as pressed
 
-// ---- Buzzer and potentiometer ----
-#define BUZZER_PIN 2             // piezo: one leg to GPIO 2, other to GND
-#define POT_PIN 1                // pot middle leg; outer legs to 3V3 and GND
+#define BUZZER_PIN 2
+#define POT_PIN 1
 bool winMode = false;            // true after a correct code, until Clear
 int lastFreq = 0;
 
-// ---- Game score (sent from the motor board) ----
+// Game state from the motor board
 volatile int16_t gameScore = 0;
 volatile bool scoreChanged = false;
+volatile uint16_t bumpCount = 0;
+volatile uint8_t gemsFound = 0;
+volatile uint8_t exitState = 0;
 
-// ---- Passcode ----
+// Passcode
 const char PASSCODE[] = "4180";
 char entered[5] = "";
 int count = 0;
 String resultMsg = "";
 uint16_t resultColor = ST77XX_WHITE;
+
+// Game time
+unsigned long gameStart = 0;        // 0 = not started yet
+bool gameDone = false;              // true after a correct code
+unsigned long gameDoneMs = 0;       // elapsed time when frozen
+uint32_t lastTimerSecs = 0xFFFFFFFF;
+
+// Gem codes revealed so far: one slot per gem (slot = gem index), "_" until found
+char revealed[5] = "____";
+uint8_t revealedCount = 0;
 
 enum Cmd : uint8_t { CMD_STOP, CMD_FWD, CMD_BACK, CMD_LEFT, CMD_RIGHT };
 
@@ -81,7 +100,32 @@ uint8_t lastPrinted = 255;
 uint8_t lastColorSeen = 255;
 unsigned long lastStatusPrint = 0;
 
-// One ISR for all four directions: only records the button state
+unsigned long elapsedMs() {
+  if (gameStart == 0) return 0;
+  if (gameDone) return gameDoneMs;
+  return millis() - gameStart;
+}
+
+void updateGameTimer() {
+  if (gameStart == 0 && activeCmd != CMD_STOP) gameStart = millis();
+}
+
+// Redraws when time changes
+void drawTimer() {
+  uint32_t secs = elapsedMs() / 1000;
+  if (secs == lastTimerSecs) return;
+  lastTimerSecs = secs;
+
+  char buf[12];
+  snprintf(buf, sizeof(buf), "Time %02lu:%02lu", (unsigned long)(secs / 60), (unsigned long)(secs % 60));
+  tft.fillRect(0, 125, 240, 28, ST77XX_BLACK);
+  tft.setTextSize(2);
+  tft.setTextColor(ST77XX_CYAN, ST77XX_BLACK);
+  tft.setCursor(20, 130);
+  tft.print(buf);
+}
+
+// NAV switch ISR
 void IRAM_ATTR navISR(void *arg) {
   NavInput *n = (NavInput *)arg;
   if (gpio_get_level((gpio_num_t)n->pin) == 0) {
@@ -110,7 +154,7 @@ const char *colorName(uint8_t code) {
   }
 }
 
-// Receives distance, color, side distances and score reports from the motor board
+// Receives distance, color, side distances, score, stats and gem events from the motor board
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
   if (len == 3 && data[0] == DIST_PACKET_TAG) {
     frontDistMM = data[1] | (data[2] << 8);
@@ -130,6 +174,19 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     if (s != gameScore) {                    // ignore repeats of the same score
       gameScore = s;
       scoreChanged = true;                   // drawn from loop(), not from this callback
+    }
+  } else if (len == 5 && data[0] == STATS_PACKET_TAG) {
+    bumpCount = data[1] | (data[2] << 8);
+    gemsFound = data[3];
+    exitState = data[4];
+  } else if (len == 3 && data[0] == GEM_PACKET_TAG) {
+    uint8_t idx = data[1];
+    uint8_t total = data[2];
+    if (idx < 4 && total > revealedCount) {  // total stops repeats from being counted twice
+      revealed[idx] = PASSCODE[idx];         // put the digit in its gem's own slot
+      revealedCount = total;
+      Serial.print("Code so far: ");
+      Serial.println(revealed);
     }
   }
 }
@@ -195,6 +252,31 @@ bool runTimed(uint8_t cmd, unsigned long ms) {
   return true;
 }
 
+// JSON with the game stats, polled by the web page
+String statsJson() {
+  String s = "{\"score\":";
+  s += (int)gameScore;
+  s += ",\"bumps\":";
+  s += (int)bumpCount;
+  s += ",\"gems\":";
+  s += (int)gemsFound;
+  s += ",\"exit\":";
+  s += (int)exitState;
+  s += ",\"code\":\"";
+  s += revealed;
+  s += "\"";
+  s += "}";
+  return s;
+}
+
+void sendJson(WiFiClient &client, const String &json) {
+  client.println("HTTP/1.1 200 OK");
+  client.println("Content-type:application/json");
+  client.println("Connection: close");
+  client.println();
+  client.println(json);
+}
+
 // isError = true shows the message in red
 void sendPage(WiFiClient &client, const String &message, bool isError) {
   client.println("HTTP/1.1 200 OK");
@@ -203,10 +285,10 @@ void sendPage(WiFiClient &client, const String &message, bool isError) {
   client.println();
   client.println("<!DOCTYPE html><html><head><meta name='viewport' content='width=device-width,initial-scale=1'>");
   client.println("<title>Robot Control</title></head>");
-  client.println("<body style='font-family:sans-serif;text-align:center;margin-top:10vh'>");
+  client.println("<body style='font-family:sans-serif;text-align:center;margin-top:6vh'>");
   client.println("<h1>Robot Control</h1>");
   client.println("<p>Type a command: F, B, L, R (forward, back, left, right), or S (stop), then seconds.</p>");
-  client.println("<p>Examples: F2, L2, B1</p>");
+  client.println("<p>Examples: F2, L2, B1, F.5</p>");
   client.println("<form action='/go' method='get'>");
   client.println("<input name='cmd' placeholder='F2' autocomplete='off' style='font-size:1.5em;width:8em;text-align:center'>");
   client.println("<button style='font-size:1.5em'>Go</button>");
@@ -220,6 +302,22 @@ void sendPage(WiFiClient &client, const String &message, bool isError) {
     client.print(message);
     client.println("</p>");
   }
+  client.println("<div id='stats' style='margin-top:24px;font-size:1.3em'>Loading stats...</div>");
+  client.println("<script>");
+  client.println("var exitNames=['Not reached','Reached, gems missing (no +500)','Reached, enter 4180 for +500','Exited successfully (+500)'];");
+  client.println("function refreshStats(){");
+  client.println("  fetch('/stats').then(function(r){return r.json();}).then(function(d){");
+  client.println("    document.getElementById('stats').innerHTML =");
+  client.println("      '<p>Score: <b>' + d.score + '</b></p>' +");
+  client.println("      '<p>Wall bumps: <b>' + d.bumps + '</b></p>' +");
+  client.println("      '<p>RFID gems collected: <b>' + d.gems + ' / 4</b></p>' +");
+  client.println("      '<p>Code: <b>' + d.code + '</b></p>' +");
+  client.println("      '<p>Exit: <b>' + exitNames[d.exit] + '</b></p>';");
+  client.println("  }).catch(function(){ document.getElementById('stats').innerHTML = '<p>Robot not responding</p>'; });");
+  client.println("}");
+  client.println("refreshStats();");
+  client.println("setInterval(refreshStats, 1000);");
+  client.println("</script>");
   client.println("</body></html>");
 }
 
@@ -250,16 +348,23 @@ void handleClient() {
     path = requestLine.substring(first + 1, second);
   }
 
+  // Stats for the web page's live panel
+  if (path == "/stats") {
+    sendJson(client, statsJson());
+    client.stop();
+    return;
+  }
+
   String message = "";
   bool isError = false;
 
   if (path.startsWith("/go?cmd=")) {
-    String text = path.substring(8);      // e.g. "F2"
+    String text = path.substring(8);      // e.g. "F2" or "F.2"
     text.toUpperCase();
     char letter = text.length() > 0 ? text.charAt(0) : 0;
-    int secs = text.length() > 1 ? text.substring(1).toInt() : 1;
-    if (secs <= 0) secs = 1;
-    if (secs > 10) secs = 10;             // safety limit
+    float secs = text.length() > 1 ? text.substring(1).toFloat() : 1.0;
+    if (secs <= 0) secs = 1.0;
+    if (secs > 10) secs = 10.0;           // safety limit
 
     uint8_t cmd = CMD_STOP;
     bool valid = true;
@@ -285,11 +390,12 @@ void handleClient() {
       Serial.print("Timed command: ");
       Serial.print(letter);
       Serial.print(" for ");
-      Serial.print(secs);
+      Serial.print(secs, 1);
       Serial.println(" s");
-      bool full = runTimed(cmd, secs * 1000UL);
+      if (gameStart == 0) gameStart = millis();
+      bool full = runTimed(cmd, (unsigned long)(secs * 1000));
       if (full) {
-        message = "Ran " + String(letter) + " for " + String(secs) + " s.";
+        message = "Ran " + String(letter) + " for " + String(secs, 1) + " s.";
       } else if (activeCmd != CMD_STOP) {
         message = "Stopped early: nav switch took over.";
         isError = true;
@@ -304,8 +410,7 @@ void handleClient() {
   client.stop();
 }
 
-// ---- Display ----
-// Title is drawn once. Digits, result line and score are redrawn after that.
+// Display
 void drawTitle() {
   tft.fillScreen(ST77XX_BLACK);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
@@ -315,7 +420,6 @@ void drawTitle() {
 }
 
 void drawDigits() {
-  // Background color is set, so each slot repaints itself without a full-screen clear
   tft.setTextSize(4);
   tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
   for (int i = 0; i < 4; i++) {
@@ -334,7 +438,7 @@ void drawMessage() {
   }
 }
 
-// Score line at the bottom of the screen
+// Score at the bottom of the screen
 void drawScore() {
   tft.fillRect(0, 205, 240, 35, ST77XX_BLACK);
   tft.setTextSize(2);
@@ -344,7 +448,7 @@ void drawScore() {
   tft.print((int)gameScore);
 }
 
-// ---- Buzzer ----
+// Buzzer
 // After a correct code, the buzzer sounds and the pot sets its pitch.
 // Clear (pad 11) stops it.
 void updateWinTone() {
@@ -362,18 +466,18 @@ void stopWinTone() {
   noTone(BUZZER_PIN);
 }
 
-// Tells the motor board the code was correct. Sent a few times in case one is lost.
-void sendCodeOk() {
-  uint8_t tagOk = CODE_OK_TAG;
+// Tells the motor board the code was correct, plus the elapsed seconds. Sent a few times in case one is lost.
+void sendCodeOk(uint16_t secs) {
+  uint8_t pkt[3] = {CODE_OK_TAG, (uint8_t)(secs & 0xFF), (uint8_t)(secs >> 8)};
   for (int i = 0; i < 3; i++) {
-    esp_now_send(receiverMAC, &tagOk, 1);
+    esp_now_send(receiverMAC, pkt, 3);
     delay(30);
   }
 }
 
-// ---- Keypad logic ----
+// Keypad logic
 void handleKey(char k) {
-  if (k == '*') {                         // pad 11: clear, also stops the buzzer
+  if (k == '*') {                         // pad 11: clear
     count = 0;
     entered[0] = '\0';
     resultMsg = "";
@@ -388,8 +492,10 @@ void handleKey(char k) {
       Serial.println(ok ? "Result: correct" : "Result: wrong");
       if (ok) {
         winMode = true;
-        lastFreq = 0;                     // forces the tone to start on the next loop
-        sendCodeOk();
+        lastFreq = 0;
+        gameDoneMs = elapsedMs();
+        gameDone = true;
+        sendCodeOk((uint16_t)(gameDoneMs / 1000));
       }
     }
   }
@@ -454,25 +560,29 @@ void setup() {
     Serial.println("MPR121 not found. Keypad disabled, robot still runs.");
   }
 
-  // Display init. The library can't confirm the screen is attached,
-  // so this message means init ran without error.
   tft.init(240, 240);
   drawTitle();
   drawDigits();
   drawMessage();
   drawScore();
-  Serial.println("ulcd found");
   Serial.println("Enter code");
 
-  WiFi.mode(WIFI_AP_STA);
+  // Same Wi-Fi order as the slides (slide 35 macros)
+  WiFi.mode(ESPNOW_WIFI_MODE);
+  WiFi.setChannel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   WiFi.STA.begin();
-  delay(200);
+  while (!(WiFi.STA.started() || WiFi.AP.started())) {
+    delay(100);
+  }
   Serial.print("Sender MAC: ");
-  Serial.println(WiFi.macAddress());      // copy this into senderMAC on the receiver
+  Serial.println(WiFi.macAddress());
 
-  WiFi.softAP(AP_SSID, AP_PASS);
+  // Access point on the same channel as ESP-NOW
+  WiFi.softAP(AP_SSID, AP_PASS, ESPNOW_WIFI_CHANNEL);
   Serial.print("AP IP address: ");
   Serial.println(WiFi.softAPIP());
+  Serial.print("ESP-NOW channel: ");
+  Serial.println(ESPNOW_WIFI_CHANNEL);
   server.begin();
 
   if (esp_now_init() != ESP_OK) {
@@ -484,7 +594,7 @@ void setup() {
 
   esp_now_peer_info_t peer = {};
   memcpy(peer.peer_addr, receiverMAC, 6);
-  peer.channel = 0;
+  peer.channel = ESPNOW_WIFI_CHANNEL;
   peer.encrypt = false;
   if (esp_now_add_peer(&peer) != ESP_OK) {
     Serial.println("Failed to add peer. Check the MAC address.");
@@ -505,12 +615,22 @@ void loop() {
     Serial.println((int)gameScore);
   }
 
+  // Code slots reset when the motor board's game is reset
+  if (gemsFound == 0) {
+    revealedCount = 0;
+    strcpy(revealed, "____");
+  }
+
+  updateGameTimer();
+
+  drawTimer();
+
   if (millis() - lastStatusPrint >= STATUS_MS) {
     lastStatusPrint = millis();
     printStatus();
   }
 
-  // Nav switch state is sent every loop, so it always takes priority
+  // Nav switch state is sent every loop
   uint8_t cmd = activeCmd;
   esp_now_send(receiverMAC, &cmd, 1);
 
