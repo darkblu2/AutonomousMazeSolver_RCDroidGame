@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <Wire.h>
 #include <Adafruit_VL53L0X.h>
 #include <Adafruit_ICM20948.h>
@@ -8,6 +9,10 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
+#include <queue>
+#include <vector>
+#include <functional>
+#include <utility>
 
 // ---------- Motor pins (TB6612FNG, same as receiver) ----------
 const int AIN1 = 4, AIN2 = 5, PWMA = 6;     // left motor
@@ -18,20 +23,21 @@ const int STBY = 7;
 const int RGB_LED_PIN = 38;
 
 // ---------- Speeds ----------
-const int SPEED = 130;
-const int RIGHT_SPEED = 160;
+const int SPEED = 128;
+const int RIGHT_SPEED = 151;
 
 // ---------- Timing ----------
 const int CELL_MM = 310;            // 31 cm cell, for reference
-const int TILE_MS = 800;            // time to drive one cell
+const int TILE_MS = 750;            // time to drive one cell
 const int CELL_STOP_MS = 5000;      // pause after each cell's readings are printed
 const int LOOP_MS = 20;             // sensor check interval during a move
 const int START_DELAY_MS = 5000;    // LED red: time to place the car at the start cell
+const unsigned long REPOSITION_MS = 10000; // manual return to start
 const int SETTLE_READS = 3;         // fresh readings taken at each cell before sensing
 
 // ---------- IMU turning ----------
 const int IMU_SIGN = 1;                      // set to -1 if a left turn reads negative
-const float TURN_TARGET_DEG = 55.0;          // gyro amount per 90-degree turn, before tilt correction
+const float TURN_TARGET_DEG = 54.5;          // gyro amount per 90-degree turn, before tilt correction
 const float TURN_TILT_GAIN = 1.0;            // how much of the measured off-grid error to correct in the turn
 const float TURN_MIN_DEG = 50.0;             // smallest turn allowed after tilt correction
 const float TURN_MAX_DEG = 60.0;             // largest turn allowed after tilt correction
@@ -70,6 +76,22 @@ const int MAX_BACK_STEPS = 4;       // most reverse pulses per stop
 const int FORWARD_STEP_MS = 100;    // length of one forward pulse
 const int MAX_FORWARD_STEPS = 4;    // most forward pulses per stop
 
+// ---------- Crash recovery (checked only after a forward move has finished) ----------
+// Recovery is ToF-only: the gyro is not used to steer or realign during recovery.
+// Right wall: touching if right < RIGHT_CRASH_MM; recover to RIGHT_WIN_MIN..RIGHT_WIN_MAX.
+const int RIGHT_CRASH_MM = 23;
+const int RIGHT_WIN_MIN_MM = 35;
+const int RIGHT_WIN_MAX_MM = 60;
+// Left wall: touching if left < LEFT_CRASH_MM; recover to LEFT_WIN_MIN..LEFT_WIN_MAX.
+const int LEFT_CRASH_MM = 60;
+const int LEFT_WIN_MIN_MM = 80;
+const int LEFT_WIN_MAX_MM = 90;
+const int CRASH_PIVOT_MS = 50;      // one pivot pulse during recovery
+const int CRASH_MAX_PIVOTS = 20;    // safety cap on pivot pulses per recovery
+const int CRASH_FWD_PULSES = 2;     // forward pulses after a recovery
+const int CRASH_FWD_MS = 100;       // length of one recovery forward pulse
+const int CRASH_SETTLE_MS = 80;     // pause after each recovery move
+
 // ---------- Centering between side walls ----------
 // Measured with the car centered in a corridor (LEFT ~162, RIGHT ~71).
 // The offset comes from how the sensors are mounted, so it is the reference.
@@ -104,7 +126,7 @@ float yawDeg = 0;         // corrected rotation during the current turn, degrees
 float rawYawDeg = 0;      // uncorrected rotation during the current turn, degrees
 unsigned long lastHeadingUs = 0;
 
-// Absolute heading, never reset. Positive = left (counterclockwise), in degrees.
+// Absolute heading within a run. Reset only after manual repositioning. Positive = left.
 float yawAbs = 0;
 // The grid direction the car should be pointing at, as an unwrapped absolute angle.
 // Starts at 0 (the direction the car points at power-on). Each left turn adds 90, each right turn subtracts 90.
@@ -114,6 +136,8 @@ float gridYaw = 0;
 const uint16_t FRONT_WALL_MM = 250;
 const uint16_t LEFT_WALL_MM  = 300;
 const uint16_t RIGHT_WALL_MM = 250;
+// Front stop distance when the edge is already known to be open (only for close obstacles).
+const uint16_t KNOWN_OPEN_STOP_MM = 100;
 
 // ---------- Directions (absolute: 0 = down, 1 = west, 2 = up, 3 = east) ----------
 // Right turns step forward through this order: down -> west -> up -> east.
@@ -135,16 +159,37 @@ const int START_COL = 0;                 // set to your start column
 const int START_FACING = DIR_FORWARD;    // direction the car points at power-on
 
 // ---------- Maze memory ----------
+// Each cell is a vertex; an opening between two adjacent cells is an edge.
 const int ROWS = 5, COLS = 5;
+// Each cell stores four absolute directions, not relative sensor directions.
+// Both maps start false. Neither wall nor open = unknown.
 bool wallMap[ROWS][COLS][4];
+bool openMap[ROWS][COLS][4]; // verified open edges, not merely absence of a wall
+// True once DFS has entered the cell; not the same as an open passage.
 bool visited[ROWS][COLS];
 
+// Test-sketch destination (this sketch does not include an RFID reader).
+// Change these two coordinates if your actual finish tile is different.
+const int GOAL_ROW = 0;
+const int GOAL_COL = 2;
+
+// Flatten the grid into 25 cell IDs so Dijkstra can use one-dimensional arrays.
+const int NODE_COUNT = ROWS * COLS;
+int shortestPath[NODE_COUNT]; // flattened cell IDs, start through goal
+int pathLength = 0;           // number of vertices, not edges
+// False during DFS; true when following the stored route without changing the map.
+bool shortestRun = false;
+
+// Current estimated cell and heading, updated as the car moves or turns.
 int robotRow = START_ROW, robotCol = START_COL;
 int facing = START_FACING;
 
+// DFS stack: parallel row and column arrays store the current branch.
+// stackTop counts the entries; stackTop - 1 is the current cell.
 int stackR[ROWS * COLS], stackC[ROWS * COLS];
 int stackTop = 0;
 
+// Set when exploration or route traversal cannot safely continue.
 bool halted = false;
 
 // Speeds applied on the most recent drive loop (used to know whether the car was moving)
@@ -152,13 +197,15 @@ int lastLeftPwm = 0, lastRightPwm = 0;
 
 // ---------- Telemetry ----------
 // USB (S3 Serial Monitor) prints everything.
-// ESP-NOW (to the C6) sends only the reading lines: CELL and TURN.
+// ESP-NOW (to the C6) sends all telemetry for battery-powered runs.
 const uint8_t TELEM_CHANNEL = 1;     // must match CHANNEL on the C6
 const bool TELEM_USB = true;         // print telemetry to the S3 Serial Monitor
-const bool C6_ONLY_READINGS = true;  // true = C6 gets only CELL and TURN lines
+const bool C6_ONLY_READINGS = false; // false = C6 gets every telemetry message
 uint8_t BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 bool telemReady = false;
 
+// Put the S3 on the same Wi-Fi channel as the C6, without joining a router.
+// Register the broadcast address as an ESP-NOW peer.
 void initTelemetry() {
   WiFi.mode(WIFI_STA);
   WiFi.disconnect();
@@ -187,6 +234,7 @@ void telem(const char* fmt, ...) {
   vsnprintf(buf, sizeof(buf), fmt, args);
   va_end(args);
   if (TELEM_USB) Serial.println(buf);
+  // With C6_ONLY_READINGS false, every message passed to telem() is sent.
   bool reading = strncmp(buf, "CELL", 4) == 0 || strncmp(buf, "TURN", 4) == 0;
   if (telemReady && (!C6_ONLY_READINGS || reading))
     esp_now_send(BCAST, (const uint8_t*)buf, strlen(buf));
@@ -203,6 +251,7 @@ const char* sideState(uint16_t d, uint8_t st, uint16_t thr) {
 struct Filter { uint16_t buf[SMOOTH_N]; int n = 0; int idx = 0; };
 Filter filt[3];
 
+// Clear the sample history so old readings from another cell are not reused.
 void resetFilters() {
   for (int i = 0; i < 3; i++) { filt[i].n = 0; filt[i].idx = 0; }
 }
@@ -243,13 +292,19 @@ float smoothed(int i, bool& ok) {
   return count ? sum / count : median;
 }
 
+// Forward declarations (also allow this sketch to be compiled as main.cpp).
+void updateHeading();
+void printReadings(const char* tag);
+
 // ---------- Motors ----------
+// The sign sets the motor direction; the magnitude sets the PWM duty.
 void setMotor(int in1, int in2, int pwmPin, int speed) {
   digitalWrite(in1, speed > 0 ? HIGH : LOW);
   digitalWrite(in2, speed < 0 ? HIGH : LOW);
   ledcWrite(pwmPin, abs(speed));
 }
 
+// Apply the requested speed to each motor independently.
 void drive(int left, int right) {
   setMotor(AIN1, AIN2, PWMA, left);
   setMotor(BIN1, BIN2, PWMB, right);
@@ -509,6 +564,7 @@ void turnTo(int target) {
 }
 
 // ---------- Sensors ----------
+// Hold all ToFs in shutdown, then enable one at a time to assign unique I2C addresses.
 void initToFs() {
   Wire.begin(SDA_PIN, SCL_PIN);
   Wire.setClock(100000);
@@ -521,11 +577,12 @@ void initToFs() {
     digitalWrite(XSHUT[i], HIGH);
     delay(10);
     if (!tof[i].begin(ADDR[i])) {
-      Serial.printf("ERROR %s ToF not found at 0x%02X\n", SENSOR_NAME[i], ADDR[i]);
+      telem("ERROR %s ToF not found at 0x%02X", SENSOR_NAME[i], ADDR[i]);
     }
   }
 }
 
+// Read one ToF and save its range status. Use 8190 to represent no range.
 uint16_t readSensor(int i) {
   VL53L0X_RangingMeasurementData_t m;
   tof[i].rangingTest(&m, false);
@@ -533,6 +590,7 @@ uint16_t readSensor(int i) {
   return (m.RangeStatus == 4) ? 8190 : m.RangeMilliMeter;
 }
 
+// Read front, left and right; add readings other than the no-range value to the filter.
 void readToFs() {
   for (int i = 0; i < 3; i++) {
     dist[i] = readSensor(i);
@@ -574,8 +632,9 @@ float centerError(bool& valid) {
   return (l - r) - (CENTER_L_MM - CENTER_R_MM);
 }
 
-// Sideways correction: angle toward the side, drive a short way, angle back,
-// then straighten to the grid direction again. Only runs if CENTER_FIX_ENABLED.
+// Sideways correction: angle toward the side, drive a short way, then angle back.
+// No gyro realign afterward; the next forward move's ensureSquare() handles heading.
+// Only runs if CENTER_FIX_ENABLED.
 void nudgeSideways(bool toLeft) {
   telem("ACT nudge %s", toLeft ? "left" : "right");
   turn90(toLeft, NUDGE_DEG);
@@ -587,7 +646,6 @@ void nudgeSideways(bool toLeft) {
   }
   stopMotors();
   turn90(!toLeft, NUDGE_DEG);
-  straightenCar(gridYaw, TURN_DRIFT_TOL_DEG);
 }
 
 // Checks that a centered-between-walls car is centered. Logs the error.
@@ -645,25 +703,77 @@ void forwardToWall() {
 }
 
 // ---------- Mapping ----------
+// Check that a cell is inside the 5 x 5 grid before accessing the arrays.
+bool inBounds(int row, int col) {
+  return row >= 0 && row < ROWS && col >= 0 && col < COLS;
+}
+
+// Mark a blocked edge and clear any previous open reading on that edge.
+// Also mark the opposite side of the neighboring cell, if there is one.
 void setWall(int row, int col, int dir) {
-  if (row < 0 || row >= ROWS || col < 0 || col >= COLS) return;
+  if (!inBounds(row, col)) return;
   wallMap[row][col][dir] = true;
+  openMap[row][col][dir] = false;
   int nr = row + DR[dir], nc = col + DC[dir];
-  if (nr >= 0 && nr < ROWS && nc >= 0 && nc < COLS)
+  if (inBounds(nr, nc)) {
     wallMap[nr][nc][(dir + 2) % 4] = true;
+    openMap[nr][nc][(dir + 2) % 4] = false;
+  }
+}
+
+// Every interior edge is shared by two neighboring cells.
+// If observations conflict, keep the wall (conservative for replay).
+void setOpen(int row, int col, int dir) {
+  if (!inBounds(row, col)) return;
+  int nr = row + DR[dir], nc = col + DC[dir];
+  if (!inBounds(nr, nc)) return;
+  // The neighbor sees this same opening in the opposite direction.
+  int opposite = (dir + 2) % 4;
+  if (wallMap[row][col][dir] || wallMap[nr][nc][opposite]) return;
+  openMap[row][col][dir] = true;
+  openMap[nr][nc][opposite] = true;
+}
+
+// Treat all edges leading outside the grid as walls before starting DFS.
+void initMazeBoundaries() {
+  for (int r = 0; r < ROWS; r++) {
+    for (int c = 0; c < COLS; c++) {
+      for (int d = 0; d < 4; d++) {
+        if (!inBounds(r + DR[d], c + DC[d])) setWall(r, c, d);
+      }
+    }
+  }
+}
+
+// Keep the original wall detection thresholds. Only confirm an opening
+// from a smoothed reading AND a valid latest reading above the threshold.
+// Missing/weak readings alone do not confirm open passages.
+void recordSide(int sensor, int dir, uint16_t threshold) {
+  bool ok;
+  float reading = smoothed(sensor, ok);
+  if (!ok) return;
+  if (reading <= threshold) {
+    setWall(robotRow, robotCol, dir);
+  } else if (rstat[sensor] == 0 && dist[sensor] > threshold && dist[sensor] < 8190) {
+    setOpen(robotRow, robotCol, dir);
+  }
 }
 
 // ---------- Driving ----------
 // Drive one cell straight at fixed speeds. The absolute heading keeps
 // updating so the grid error can be measured afterwards.
-// If the smoothed front shows a wall, stop, record it, and return false.
-bool driveTile() {
+// If the edge is already known to be open, only a close obstacle stops the move
+// (KNOWN_OPEN_STOP_MM), and no wall is recorded. Otherwise the normal front-wall
+// threshold applies. Returns false if the move was stopped early.
+bool driveTile(bool knownOpen = false) {
   unsigned long start = millis();
   unsigned long lastLog = start;
   resetFilters();
   lastLeftPwm = 0;
   lastRightPwm = 0;
   telem("ACT moving forward into cell, up to %d ms", TILE_MS);
+
+  const uint16_t stopMm = knownOpen ? KNOWN_OPEN_STOP_MM : FRONT_WALL_MM;
 
   while (millis() - start < TILE_MS) {
     readToFs();
@@ -672,10 +782,19 @@ bool driveTile() {
     bool okF;
     float fF = smoothed(0, okF);
 
-    if (okF && fF <= FRONT_WALL_MM) {
-      telem("ACT stop, front wall at %.0f mm, after %lu ms", fF, (unsigned long)(millis() - start));
-      rampToStop(lastLeftPwm != 0 || lastRightPwm != 0);
-      setWall(robotRow, robotCol, facing);
+    if (okF && fF <= stopMm) {
+      telem("ACT stop, front %s at %.0f mm, after %lu ms",
+            knownOpen ? "obstacle" : "wall", fF, (unsigned long)(millis() - start));
+      if (shortestRun) {
+        // A replay obstruction makes localization uncertain. Stop now,
+        // preserve the explored map, and do not try another move.
+        stopMotors();
+        digitalWrite(STBY, LOW);
+      } else {
+        rampToStop(lastLeftPwm != 0 || lastRightPwm != 0);
+        // Only record a wall when the passage was not already confirmed open.
+        if (!knownOpen) setWall(robotRow, robotCol, facing);
+      }
       return false;
     }
 
@@ -696,6 +815,95 @@ bool driveTile() {
   return true;
 }
 
+// ---------- Crash recovery ----------
+// Median of three readings from one side sensor (1 = left, 2 = right).
+// Returns -1 if there is no reading.
+int readSideMedian(int sensorIdx) {
+  uint16_t v[3];
+  for (int k = 0; k < 3; k++) {
+    v[k] = readSensor(sensorIdx);
+    delay(20);
+  }
+  // Sort three values
+  for (int a = 0; a < 2; a++) {
+    for (int b = 0; b < 2 - a; b++) {
+      if (v[b] > v[b + 1]) { uint16_t t = v[b]; v[b] = v[b + 1]; v[b + 1] = t; }
+    }
+  }
+  return (v[1] >= 8190) ? -1 : (int)v[1];
+}
+
+// Drive for ms while still integrating the gyro, so the heading stays correct.
+void timedDrive(int left, int right, int ms) {
+  drive(left, right);
+  unsigned long t0 = millis();
+  while (millis() - t0 < ms) {
+    updateHeading();
+    delay(5);
+  }
+  stopMotors();
+}
+
+// Pause after a recovery move while still integrating the gyro.
+void crashSettle() {
+  unsigned long t0 = millis();
+  while (millis() - t0 < CRASH_SETTLE_MS) {
+    updateHeading();
+    delay(10);
+  }
+}
+
+// Recovers from touching one side wall. ToF-only: no gyro realign inside or after.
+//   sensorIdx:      1 = left sensor, 2 = right sensor
+//   pivotAwayLeft:  true if turning left moves the car away from this wall
+//   crashMm:        reading below this = touching the wall
+//   winMin/winMax:  target window for the reading
+// Backs up one pulse, pivots until the reading is in the window, then drives
+// forward CRASH_FWD_PULSES pulses. Returns true if a crash was handled.
+bool recoverSide(int sensorIdx, bool pivotAwayLeft, int crashMm,
+                 int winMin, int winMax, const char* name) {
+  int r = readSideMedian(sensorIdx);
+  if (r < 0 || r >= crashMm) return false;
+
+  telem("CRASH %s %d mm, backing up", name, r);
+  timedDrive(-BACK_SPEED, -BACK_RIGHT_SPEED, BACK_STEP_MS);
+  crashSettle();
+
+  for (int p = 0; p < CRASH_MAX_PIVOTS; p++) {
+    r = readSideMedian(sensorIdx);
+    if (r < 0) {
+      telem("CRASH %s sensor lost, stopping recovery", name);
+      break;
+    }
+    if (r >= winMin && r <= winMax) {
+      telem("CRASH %s recovered, %d mm", name, r);
+      break;
+    }
+    // Too close to the wall: pivot away from it. Too far: pivot back toward it.
+    bool tooClose = r < winMin;
+    bool turnLeft = tooClose ? pivotAwayLeft : !pivotAwayLeft;
+    telem("CRASH %s pivot %s, %d mm", name, turnLeft ? "left" : "right", r);
+    if (turnLeft) timedDrive(-PULSE_SPEED, PULSE_RIGHT_SPEED, CRASH_PIVOT_MS);
+    else          timedDrive(PULSE_SPEED, -PULSE_RIGHT_SPEED, CRASH_PIVOT_MS);
+    crashSettle();
+  }
+
+  telem("CRASH %s forward %d pulses", name, CRASH_FWD_PULSES);
+  for (int i = 0; i < CRASH_FWD_PULSES; i++) {
+    timedDrive(SPEED, RIGHT_SPEED, CRASH_FWD_MS);
+    crashSettle();
+  }
+  return true;
+}
+
+// Checks both side walls after a finished forward move, ToF-only.
+// Right wall: pivot left to move away. Left wall: pivot right to move away.
+bool crashRecover() {
+  bool right = recoverSide(2, true,  RIGHT_CRASH_MM, RIGHT_WIN_MIN_MM, RIGHT_WIN_MAX_MM, "RIGHT");
+  bool left  = recoverSide(1, false, LEFT_CRASH_MM,  LEFT_WIN_MIN_MM,  LEFT_WIN_MAX_MM,  "LEFT");
+  return right || left;
+}
+
 // Before any forward move, make sure the car is square to the grid.
 // Turns already do this; this check covers anything that left it off.
 void ensureSquare() {
@@ -707,11 +915,23 @@ void ensureSquare() {
 }
 
 // Drives one cell. Afterwards: fix front spacing with the ToF sensors,
-// square up to the grid with the IMU, check centering between the side walls,
-// then update the position. The pause after the reading is printed happens in sense().
+// square up to the grid with the IMU, check for a crash on either side (ToF only),
+// check centering between the side walls, then update the position.
+// The pause after the reading is printed happens in sense().
 bool moveCell() {
   ensureSquare();
-  if (!driveTile()) {
+  if (shortestRun && fabsf(offGrid()) > TURN_DRIFT_TOL_DEG) {
+    telem("RUN HALT: cannot align before move (error %+.1f deg)", offGrid());
+    stopMotors();
+    digitalWrite(STBY, LOW);
+    return false;
+  }
+
+  // If this edge was already confirmed open, skip the normal front-wall stop.
+  bool knownOpen = openMap[robotRow][robotCol][facing];
+
+  if (!driveTile(knownOpen)) {
+    if (shortestRun) return false; // do not apply corrections after a blocked replay
     backOffIfTooClose();
     forwardToWall();
     straightenCar(gridYaw, DRIFT_TOL_DEG);
@@ -720,10 +940,15 @@ bool moveCell() {
   backOffIfTooClose();
   forwardToWall();
   straightenCar(gridYaw, DRIFT_TOL_DEG);
+  // The forward move has finished, so check both side walls now (ToF only, no gyro realign).
+  crashRecover();
   checkCentering();
   rezeroBias();              // car is stopped: refresh the gyro bias
+  // Successful movement confirms the passage in both directions.
+  if (!shortestRun) setOpen(robotRow, robotCol, facing);
   robotRow += DR[facing];
   robotCol += DC[facing];
+  printReadings("FWD");      // F/L/R after this forward move
   telem("ACT moved to (%d,%d)", robotRow, robotCol);
   return true;
 }
@@ -736,14 +961,11 @@ void sense() {
   backOffIfTooClose();
   forwardToWall();
   settleReadings();
-  bool okF, okL, okR;
-  float fF = smoothed(0, okF);
-  float fL = smoothed(1, okL);
-  float fR = smoothed(2, okR);
-
-  if (okF && fF <= FRONT_WALL_MM) setWall(robotRow, robotCol, facing);
-  if (okL && fL <= LEFT_WALL_MM)  setWall(robotRow, robotCol, (facing + 3) % 4);
-  if (okR && fR <= RIGHT_WALL_MM) setWall(robotRow, robotCol, (facing + 1) % 4);
+  // Convert the three relative sensor directions into absolute grid directions.
+  // The rear is not sensed here; a successful move can confirm that edge.
+  recordSide(0, facing, FRONT_WALL_MM);
+  recordSide(1, (facing + 3) % 4, LEFT_WALL_MM);
+  recordSide(2, (facing + 1) % 4, RIGHT_WALL_MM);
 
   int fr = robotRow + DR[facing];
   int fc = robotCol + DC[facing];
@@ -755,6 +977,7 @@ void sense() {
   delay(CELL_STOP_MS);
 }
 
+// Push a newly visited cell onto the DFS stack.
 void pushCell(int r, int c) {
   stackR[stackTop] = r;
   stackC[stackTop] = c;
@@ -762,15 +985,21 @@ void pushCell(int r, int c) {
 }
 
 // ---------- Exploration (stack version) ----------
+// Explore one unvisited neighbor at a time, then backtrack when a branch ends.
+// The visited array prevents loops; the stack remembers how to return.
 void exploreMaze() {
   visited[robotRow][robotCol] = true;
   sense();
   pushCell(robotRow, robotCol);
 
+  // Keep exploring until every reachable branch is exhausted or a move fails.
   while (stackTop > 0 && !halted) {
+    // Look at the cell on top of the stack without removing it yet.
     int r = stackR[stackTop - 1];
     int c = stackC[stackTop - 1];
 
+    // Pick the first in-bounds, unvisited neighbor without a known wall.
+    // Unknown edges may be attempted during DFS, but not during Dijkstra.
     int next = -1;
     for (int d = 0; d < 4; d++) {
       int nr = r + DR[d], nc = c + DC[d];
@@ -781,21 +1010,26 @@ void exploreMaze() {
       break;
     }
 
+    // If a new neighbor exists, turn toward it and attempt one cell movement.
     if (next >= 0) {
       telem("go %s from (%d,%d)", absName[next], r, c);
       turnTo(next);
+      // A blocked move leaves the logical position unchanged; sense and try again.
       if (!moveCell()) {
         sense();
         continue;
       }
+      // Remember the new cell and its walls before continuing down this branch.
       visited[robotRow][robotCol] = true;
       sense();
       pushCell(robotRow, robotCol);
     } else {
+      // No new neighbors: pop this cell and return to the previous stack entry.
       stackTop--;
       if (stackTop == 0) break;
       int pr = stackR[stackTop - 1];
       int pc = stackC[stackTop - 1];
+      // Find which absolute direction leads back to the parent cell.
       int back = -1;
       for (int d = 0; d < 4; d++) {
         if (r + DR[d] == pr && c + DC[d] == pc) back = d;
@@ -803,6 +1037,7 @@ void exploreMaze() {
       if (back < 0) { halted = true; telem("HALT: no route back from (%d,%d)", r, c); break; }
       telem("dead end at (%d,%d), back %s", r, c, absName[back]);
       turnTo(back);
+      // Backtracking must succeed or the stack no longer matches the car position.
       if (!moveCell()) {
         halted = true;
         telem("HALT: could not drive back to (%d,%d)", pr, pc);
@@ -815,21 +1050,238 @@ void exploreMaze() {
   telem(halted ? "EXPLORE STOPPED EARLY" : "EXPLORE COMPLETE");
 }
 
-// Sends one message per row: each cell shows F R B L (# wall, . open)
+// Sends one message per row: each cell shows F R B L (# wall, . open, ? unknown)
+char mapSymbol(int r, int c, int d) {
+  if (wallMap[r][c][d]) return '#';
+  if (openMap[r][c][d]) return '.';
+  return '?';
+}
+// Print all five rows in absolute direction order: down, west, up, east.
 void printMap() {
-  telem("MAP F R B L per cell (# wall, . open)");
+  telem("MAP F R B L per cell (# wall, . open, ? unknown)");
+  delay(20); // pace ESP-NOW bursts while the robot is stopped
   for (int r = 0; r < ROWS; r++) {
     char line[128];
     int p = 0;
     for (int c = 0; c < COLS; c++) {
       p += snprintf(line + p, sizeof(line) - p, "%c%c%c%c ",
-        wallMap[r][c][DIR_FORWARD] ? '#' : '.',
-        wallMap[r][c][DIR_RIGHT]   ? '#' : '.',
-        wallMap[r][c][DIR_BACK]    ? '#' : '.',
-        wallMap[r][c][DIR_LEFT]    ? '#' : '.');
+        mapSymbol(r, c, DIR_FORWARD),
+        mapSymbol(r, c, DIR_RIGHT),
+        mapSymbol(r, c, DIR_BACK),
+        mapSymbol(r, c, DIR_LEFT));
     }
     telem("%s", line);
+    delay(20); // pace map rows for the C6
   }
+}
+
+// ---------- Dijkstra: shortest path on the explored maze ----------
+// Convert (row, col) into a unique ID: row * COLS + col.
+// Convert back using ID / COLS for row and ID % COLS for col.
+int cellId(int r, int c) { return r * COLS + c; }
+
+// An edge must connect two visited cells and be confirmed open on both sides.
+bool usableEdge(int r, int c, int d) {
+  if (!inBounds(r, c) || !visited[r][c]) return false;
+  int nr = r + DR[d], nc = c + DC[d];
+  if (!inBounds(nr, nc) || !visited[nr][nc]) return false;
+  int opposite = (d + 2) % 4;
+  return openMap[r][c][d] && openMap[nr][nc][opposite] &&
+         !wallMap[r][c][d] && !wallMap[nr][nc][opposite];
+}
+
+// Find the minimum number of cell movements from the start to the goal.
+// Use the explored grid as an undirected graph with a weight of 1 per edge.
+// Return false if the destination cannot be reached through confirmed openings.
+bool findShortestPath(int goalRow, int goalCol) {
+  pathLength = 0;
+  if (!inBounds(goalRow, goalCol) || !visited[goalRow][goalCol] ||
+      !visited[START_ROW][START_COL]) {
+    telem("DIJKSTRA FAIL: start or goal not mapped");
+    return false;
+  }
+
+  // INF = no route found yet. previous[] records the cell used to reach each node.
+  const int INF = 1000000;
+  int distance[NODE_COUNT];
+  int previous[NODE_COUNT];
+  // Initialize all nodes as unreachable with no predecessor.
+  for (int i = 0; i < NODE_COUNT; i++) {
+    distance[i] = INF;
+    previous[i] = -1;
+  }
+
+  // pair = (cost from start, cell ID). Smallest cost is popped first.
+  using Entry = std::pair<int, int>;
+  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
+  int start = cellId(START_ROW, START_COL);
+  int goal = cellId(goalRow, goalCol);
+  // The start costs zero moves to reach; it is the first entry in the queue.
+  distance[start] = 0;
+  pq.push({0, start});
+
+  // Always expand the lowest-cost cell before considering more expensive ones.
+  while (!pq.empty()) {
+    // Remove the entry with the smallest known number of moves.
+    Entry current = pq.top();
+    pq.pop();
+    int cost = current.first;
+    int u = current.second;
+    if (cost != distance[u]) continue; // skip outdated queue entries
+    // Once the goal is popped with its current cost, its shortest distance is final.
+    if (u == goal) break;
+
+    // Check all four neighboring cells in the learned maze.
+    int r = u / COLS, c = u % COLS;
+    for (int d = 0; d < 4; d++) {
+      if (!usableEdge(r, c, d)) continue;
+      int v = cellId(r + DR[d], c + DC[d]);
+      int newCost = cost + 1; // each tile-to-tile move has equal cost
+      // Relax the edge: update only when this route is shorter than the old one.
+      if (newCost < distance[v]) {
+        distance[v] = newCost;
+        // Store the predecessor so the route can be reconstructed later.
+        previous[v] = u;
+        pq.push({newCost, v});
+      }
+    }
+  }
+
+  // No route through visited cells and confirmed open edges was found.
+  if (distance[goal] == INF) {
+    telem("DIJKSTRA FAIL: no confirmed route to (%d,%d)", goalRow, goalCol);
+    return false;
+  }
+
+  // Follow predecessor links backwards, then reverse into start-to-goal order.
+  for (int v = goal; v != -1; v = previous[v]) {
+    if (pathLength >= NODE_COUNT) {
+      pathLength = 0;
+      return false;
+    }
+    shortestPath[pathLength++] = v;
+    if (v == start) break;
+  }
+  // The predecessor chain must end at the start cell.
+  if (shortestPath[pathLength - 1] != start) {
+    pathLength = 0;
+    return false;
+  }
+  // Reverse the array in place so index 0 is the start, not the goal.
+  for (int i = 0; i < pathLength / 2; i++) {
+    int tmp = shortestPath[i];
+    shortestPath[i] = shortestPath[pathLength - 1 - i];
+    shortestPath[pathLength - 1 - i] = tmp;
+  }
+
+  // pathLength includes the start cell; the number of moves is one less.
+  // CELL_MM gives a nominal distance only, not an elapsed-time measurement.
+  telem("DIJKSTRA COMPLETE: %d moves, %d mm nominal distance", distance[goal], distance[goal] * CELL_MM);
+  delay(20); // pace ESP-NOW path messages while stopped
+  for (int i = 0; i < pathLength; i++) {
+    telem("PATH %02d: (%d,%d)", i, shortestPath[i] / COLS, shortestPath[i] % COLS);
+    delay(20);
+  }
+  return true;
+}
+
+// ---------- Manual return to start ----------
+// Give the user time to physically return the car to the start cell, facing START_FACING.
+// Keep the S3 powered so the maze and shortest path remain in RAM.
+void waitForReposition() {
+  stopMotors();
+  digitalWrite(STBY, LOW); // physically disable motor driver while handling robot
+  rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
+  telem("REPOSITION: place robot at (%d,%d), facing %s. Release before green.",
+        START_ROW, START_COL, absName[START_FACING]);
+
+  // Countdown uses wall-clock milliseconds, not one blocking delay per print.
+  unsigned long start = millis();
+  int lastSeconds = -1;
+  while (millis() - start < REPOSITION_MS) {
+    unsigned long elapsed = millis() - start;
+    if (elapsed >= REPOSITION_MS) break;
+    int seconds = (REPOSITION_MS - elapsed + 999) / 1000;
+    // Print only when the displayed number of seconds changes.
+    if (seconds != lastSeconds) {
+      telem("REPOSITION: %d seconds remaining", seconds);
+      lastSeconds = seconds;
+    }
+    delay(10);
+  }
+
+  // The physical placement is the new heading reference. Keep the maze,
+  // planned route and existing calibrated gyro bias. Do not reboot.
+  robotRow = START_ROW;
+  robotCol = START_COL;
+  facing = START_FACING;
+  // The new physical heading becomes zero for both measured and desired yaw.
+  yawAbs = 0;
+  gridYaw = 0;
+  yawDeg = 0;
+  rawYawDeg = 0;
+  // Clear movement history and sensor samples from the previous position.
+  lastLeftPwm = 0;
+  lastRightPwm = 0;
+  // Restart gyro integration so the manual handling interval is not integrated.
+  resetFilters();
+  lastHeadingUs = micros();
+  stopMotors();
+  // Re-enable the motor driver and turn the LED green to begin traversal.
+  digitalWrite(STBY, HIGH);
+  rgbLedWrite(RGB_LED_PIN, 0, 255, 0);
+}
+
+// ---------- Execute shortest path ----------
+// Follow the saved path in order, using the same cell movement and alignment code.
+// No new exploration or elapsed-time tracking is needed in this phase.
+bool followShortestPath() {
+  shortestRun = true;
+  telem("RUN START: %d moves", pathLength - 1);
+
+  // Skip index 0 because the car is already physically at the start.
+  for (int i = 1; i < pathLength; i++) {
+    // Decode the next cell ID and find the direction from the current cell.
+    int nr = shortestPath[i] / COLS, nc = shortestPath[i] % COLS;
+    int dir = -1;
+    for (int d = 0; d < 4; d++) {
+      if (robotRow + DR[d] == nr && robotCol + DC[d] == nc) {
+        dir = d;
+        break;
+      }
+    }
+    // Do not move if the next cell is not adjacent or the planned edge is blocked.
+    if (dir < 0 || !usableEdge(robotRow, robotCol, dir)) {
+      telem("RUN HALT: invalid planned edge to (%d,%d)", nr, nc);
+      halted = true;
+      break;
+    }
+
+    telem("RUN STEP %d/%d: (%d,%d) -> (%d,%d), %s", i, pathLength - 1,
+          robotRow, robotCol, nr, nc, absName[dir]);
+    // Turn, drive one cell, and check that the logical position matches the path.
+    turnTo(dir);
+    if (!moveCell() || robotRow != nr || robotCol != nc) {
+      telem("RUN HALT: move failed; physical position may be uncertain");
+      halted = true;
+      break;
+    }
+    // No sense() call here: no exploration pauses or new map decisions.
+  }
+
+  // Disable the driver at the end of the route or after a failed move.
+  stopMotors();
+  digitalWrite(STBY, LOW);
+  shortestRun = false;
+  if (halted) {
+    rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
+    return false;
+  }
+  // Blue = route finished; report moves and cells, including the start.
+  rgbLedWrite(RGB_LED_PIN, 0, 0, 255);
+  telem("RUN COMPLETE: exit (%d,%d), %d moves, %d cells including start",
+        robotRow, robotCol, pathLength - 1, pathLength);
+  return true;
 }
 
 // ---------- Setup and loop ----------
@@ -856,7 +1308,7 @@ void setup() {
 
   // IMU on the same I2C bus as the ToF sensors (address 0x68)
   if (!imu.begin_I2C(0x68, &Wire)) {
-    Serial.println("ERROR ICM-20948 not found at 0x68");
+    telem("ERROR ICM-20948 not found at 0x68");
     while (1) delay(100);
   }
   calibrateGyro();
@@ -870,11 +1322,26 @@ void setup() {
   delay(START_DELAY_MS);
   rgbLedWrite(RGB_LED_PIN, 0, 0, 0);
 
+  // Phase 1: map the maze using DFS, then send the discovered map to the C6.
+  initMazeBoundaries();
   telem("EXPLORE START");
   exploreMaze();
   printMap();
+
+  // Do not start shortest-path traversal from an aborted exploration or missing route.
+  if (halted || !findShortestPath(GOAL_ROW, GOAL_COL)) {
+    stopMotors();
+    digitalWrite(STBY, LOW);
+    rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
+    telem("RUN NOT STARTED: exploration failed or no confirmed path");
+    return;
+  }
+
+  // Phase 2: the route is ready. Wait for manual repositioning, then follow it once.
+  waitForReposition();
+  followShortestPath();
 }
 
 void loop() {
-  // Exploration runs once in setup()
+  // Exploration, repositioning and shortest-path run execute once in setup().
 }
