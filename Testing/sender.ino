@@ -19,7 +19,7 @@ WiFiServer server(80);
 #define ESPNOW_WIFI_CHANNEL 1
 
 // Motor board MAC (raw bytes used by esp_now_send and esp_now_add_peer)
-uint8_t receiverMAC[6] = {0x1C, 0xDB, 0xD4, 0x9C, 0x2D, 0x9C};
+const uint8_t receiverMAC[6] = {0x1C, 0xDB, 0xD4, 0x9C, 0x2D, 0x9C};
 
 // Packet tags from the motor board
 const uint8_t DIST_PACKET_TAG = 0xA0;
@@ -29,6 +29,13 @@ const uint8_t STATS_PACKET_TAG = 0xB1;       // bumps, gems and exit state
 const uint8_t SIDE_PACKET_TAG = 0xE0;        // left/right distances and blocked flags
 const uint8_t CODE_OK_TAG = 0xD0;            // sent to the motor board when the code is correct
 const uint8_t GEM_PACKET_TAG = 0xB2;         // a gem was collected: gem index and total
+const uint8_t AUTO_START_TAG = 0xF0;         // sent to the motor board on a button press (no payload)
+
+// Pushbutton on GPIO 6: starts the autonomous run on the motor board (wired to GND)
+const uint8_t AUTO_BUTTON_PIN = 6;
+bool autoBtnLast = HIGH;                     // INPUT_PULLUP: HIGH = released
+unsigned long autoBtnChangeMs = 0;
+
 const uint16_t STOP_DIST_MM = 40;            // no forward at or below this distance
 const unsigned long DIST_MAX_AGE_MS = 1000;  // older reading counts as missing
 const unsigned long STATUS_MS = 1000;        // status line once per second
@@ -96,8 +103,8 @@ volatile unsigned long frontDistTime = 0;   // 0 = no reading yet
 volatile uint16_t leftDistMM = 0;
 volatile uint16_t rightDistMM = 0;
 volatile uint8_t blockFlags = 0;            // bit 0 = front, bit 1 = left, bit 2 = right
+volatile uint8_t lastColorSeen = 255;
 uint8_t lastPrinted = 255;
-uint8_t lastColorSeen = 255;
 unsigned long lastStatusPrint = 0;
 
 unsigned long elapsedMs() {
@@ -160,11 +167,7 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     frontDistMM = data[1] | (data[2] << 8);
     frontDistTime = millis();
   } else if (len == 2 && data[0] == COLOR_PACKET_TAG) {
-    if (data[1] != lastColorSeen) {          // print only when the color changes
-      lastColorSeen = data[1];
-      Serial.print("[color] ");
-      Serial.println(colorName(data[1]));
-    }
+    lastColorSeen = data[1];         // main loop prints changes
   } else if (len == 6 && data[0] == SIDE_PACKET_TAG) {
     leftDistMM = data[1] | (data[2] << 8);
     rightDistMM = data[3] | (data[4] << 8);
@@ -534,6 +537,20 @@ void checkKeypad() {
   }
 }
 
+// Sends one start packet on a press (button wired to GND)
+void checkAutoButton() {
+  bool level = digitalRead(AUTO_BUTTON_PIN);
+  if (level == autoBtnLast) return;
+  if (millis() - autoBtnChangeMs < 50) return;     // debounce
+  autoBtnChangeMs = millis();
+  autoBtnLast = level;
+  if (level == LOW) {
+    uint8_t tag = AUTO_START_TAG;
+    esp_now_send(receiverMAC, &tag, 1);
+    Serial.println("Autonomous start sent");
+  }
+}
+
 void setup() {
   Serial.begin(115200);
   delay(500);
@@ -542,6 +559,8 @@ void setup() {
     pinMode(navInputs[i].pin, INPUT_PULLUP);
     attachInterruptArg(navInputs[i].pin, navISR, &navInputs[i], CHANGE);
   }
+
+  pinMode(AUTO_BUTTON_PIN, INPUT_PULLUP);
 
   // Pot reads 0 to 3.1 V on GPIO 1
   analogSetAttenuation(ADC_11db);
@@ -567,7 +586,7 @@ void setup() {
   drawScore();
   Serial.println("Enter code");
 
-  // Same Wi-Fi order as the slides (slide 35 macros)
+  // Wi-Fi in the same order as the slides (slide 35 macros)
   WiFi.mode(ESPNOW_WIFI_MODE);
   WiFi.setChannel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   WiFi.STA.begin();
@@ -606,6 +625,7 @@ void setup() {
 void loop() {
   handleClient();
   checkKeypad();
+  checkAutoButton();
   updateWinTone();
 
   if (scoreChanged) {
