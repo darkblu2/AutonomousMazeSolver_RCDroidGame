@@ -1,8 +1,4 @@
-// RECEIVER: ESP32-S3 motor board (TB6512FNG) + 3x VL53L0X + APDS-9960 color + RC522 RFID + ESP-NOW from nav board
-// Sensors: 0 = front, 1 = left, 2 = right
-// Libraries: Adafruit VL53L0X, SparkFun APDS9960, MFRC522
-// Serial Monitor: "c" = recalibrate color with a white card (pauses motors ~5 s)
-//                 "z" = reset score, gems and exit
+// RECEIVER: ESP32-S3 motor board (TB6612FNG) + 3x VL53L0X + APDS-9960 color + RC522 RFID + ESP-NOW from nav board
 #include <WiFi.h>
 #include <esp_now.h>
 #include <Wire.h>
@@ -12,65 +8,73 @@
 #include <SparkFun_APDS9960.h>
 #include <MFRC522.h>
 
-// ---- Motor pins (TB6612FNG) ----
+// Motor pins
 const int AIN1 = 4, AIN2 = 5, PWMA = 6;    // left motor
 const int BIN1 = 15, BIN2 = 16, PWMB = 17; // right motor
 const int STBY = 7;
 
-// ---- I2C pins (shared by all sensors) ----
+// I2C pins
 const int SDA_PIN = 8, SCL_PIN = 9;
 
-// ---- VL53L0X XSHUT pins and addresses ----
+// VL53L0X XSHUT pins and addresses
 const int NUM_TOF = 3;
 const int XSHUT_PINS[NUM_TOF] = {41, 42, 40};        // front, left, right
 const uint8_t TOF_ADDR[NUM_TOF] = {0x30, 0x31, 0x32};
 const int SENSOR_FRONT = 0, SENSOR_LEFT = 1, SENSOR_RIGHT = 2;
 Adafruit_VL53L0X tof[NUM_TOF];
 
-// ---- RC522 RFID pins ----
+// RC522 RFID pins
 #define RST_PIN   14
 #define SS_PIN    10
 #define SCK_PIN   12
 #define MOSI_PIN  11
 #define MISO_PIN  13
-MFRC522 mfrc522(SS_PIN, RST_PIN);  // Create MFRC522 instance
+MFRC522 mfrc522(SS_PIN, RST_PIN);
 bool rfidOk = false;
 
-// ---- Nav board (sender) MAC ----
+// Nav board (sender) MAC
 uint8_t senderMAC[] = {0x94, 0xA9, 0x90, 0xDB, 0xC5, 0x80};
 
-// ---- Settings ----
+// Settings
 const int SPEED = 120;
 const int RIGHT_SPEED = 130;
+const int BOOST_SPEED = 180;               // blue tile: autonomous speed
 const unsigned long TIMEOUT_MS = 300;      // stop if no command for this long
 const unsigned long DIST_READ_MS = 50;
+const unsigned long COLOR_CHECK_MS = 100;  // floor color check for terrain
 const unsigned long PRINT_MS = 1000;       // status line once per second
 const unsigned long RFID_STATUS_MS = 2000; // "waiting for card" line every 2 seconds
 const uint8_t DIST_PACKET_TAG = 0xA0;
 const uint8_t COLOR_PACKET_TAG = 0xC0;
 const uint8_t SCORE_PACKET_TAG = 0xB0;
+const uint8_t STATS_PACKET_TAG = 0xB1;     // bumps, gems and exit state
 const uint8_t SIDE_PACKET_TAG = 0xE0;      // left/right distances and blocked flags
-const uint8_t CODE_OK_TAG = 0xD0;          // sent by the nav board when the code is correct
+const uint8_t CODE_OK_TAG = 0xD0;          // code correct, followed by elapsed seconds
+const uint8_t GEM_PACKET_TAG = 0xB2;       // a new gem was collected: gem index and total
+
+// Terrain timing (milliseconds)
+const unsigned long RED_STOP_MS = 5000;    // red tile: stop 5 seconds
+const unsigned long BLUE_BOOST_MS = 1000;  // blue tile: fast for 1 second
 
 // Limits (mm). A blocked side clears only after the distance grows past its resume value.
 const uint16_t FRONT_STOP_MM = 40;
 const uint16_t FRONT_RESUME_MM = 55;
 const uint16_t LEFT_STOP_MM = 65;
-const uint16_t LEFT_RESUME_MM = 75;     // stop + 10
+const uint16_t LEFT_RESUME_MM = 75;
 const uint16_t RIGHT_STOP_MM = 20;
-const uint16_t RIGHT_RESUME_MM = 30;    // stop + 10
+const uint16_t RIGHT_RESUME_MM = 30;
 
-// ---- Game scoring ----
+// Game scoring
 const int16_t GEM_POINTS = 100;            // each unique gem card, before the exit
 const int16_t EXIT_POINTS = 500;           // all gems first, then exit, then correct code
 const int16_t BUMP_PENALTY = -20;          // each time a side goes from clear to blocked
-const unsigned long SCORE_SEND_MS = 300;   // resend score this often even if unchanged
+const unsigned long SCORE_SEND_MS = 300;   // resend score and stats this often even if unchanged
 
 // UID of the exit card (D6 B6 16 3E)
 const uint8_t EXIT_UID_SIZE = 4;
 const uint8_t EXIT_UID[10] = {0xD6, 0xB6, 0x16, 0x3E, 0, 0, 0, 0, 0, 0};
 
-// ---- Gems and exit ----
+// Gems and exit
 const uint8_t GEM_COUNT = 4;
 const uint8_t GEM_UID_SIZE = 4;
 const uint8_t GEM_UIDS[GEM_COUNT][4] = {
@@ -84,11 +88,22 @@ bool exitReached = false;                  // exit card has been read
 bool exitEligible = false;                 // all gems were collected before the exit card
 bool exitAwarded = false;                  // +500 given
 volatile bool codeReceived = false;        // correct code arrived from the nav board
+volatile uint16_t timeTaken = 0;           // elapsed seconds sent with the correct code
 int16_t score = 0;
+uint16_t bumpCount = 0;                    // number of wall hits this game
 int16_t lastScoreSent = 0;
 unsigned long lastScoreSend = 0;
 
 enum Cmd : uint8_t { CMD_STOP, CMD_FWD, CMD_BACK, CMD_LEFT, CMD_RIGHT };
+
+// Terrain (floor color)
+enum Terrain : uint8_t { TERRAIN_NONE, TERRAIN_RED, TERRAIN_BLUE };
+Terrain currentTerrain = TERRAIN_NONE;
+bool terrainStop = false;                  // true while stopped on red
+bool boostActive = false;                  // true while autonomously fast on blue
+unsigned long terrainStopStart = 0;
+unsigned long boostStart = 0;
+unsigned long lastColorCheck = 0;
 
 SparkFun_APDS9960 apds = SparkFun_APDS9960();
 
@@ -104,7 +119,7 @@ unsigned long lastRfidStatus = 0;
 
 float rW = 1, gW = 1, bW = 1;   // white reference
 
-// ---- Motor control ----
+// Motor control
 void setMotor(int in1, int in2, int pwmPin, int speed) {
   if (speed > 0) {
     digitalWrite(in1, HIGH);
@@ -125,24 +140,37 @@ void drive(int left, int right) {
 }
 
 void applyCommand(uint8_t cmd) {
-  if (cmd == CMD_FWD && frontBlocked) cmd = CMD_STOP;    // wall ahead
-  if (cmd == CMD_LEFT && leftBlocked) cmd = CMD_STOP;    // wall on the left
-  if (cmd == CMD_RIGHT && rightBlocked) cmd = CMD_STOP;  // wall on the right
+  if (terrainStop) cmd = CMD_STOP;           // red tile: hold still, no operator input
+  else if (boostActive) cmd = CMD_FWD;       // blue tile: autonomous forward
+
+  if (cmd == CMD_FWD && frontBlocked) cmd = CMD_STOP;
+  if (cmd == CMD_LEFT && leftBlocked) cmd = CMD_STOP;
+  if (cmd == CMD_RIGHT && rightBlocked) cmd = CMD_STOP;
+
+  int spd = boostActive ? BOOST_SPEED : SPEED;
+  int rspd = boostActive ? BOOST_SPEED : RIGHT_SPEED;
+
   switch (cmd) {
-    case CMD_FWD:   drive( SPEED,  RIGHT_SPEED); break;
-    case CMD_BACK:  drive(-SPEED, -RIGHT_SPEED); break;
-    case CMD_LEFT:  drive(-SPEED,  SPEED); break;   // pivot left
-    case CMD_RIGHT: drive( SPEED, -SPEED); break;   // pivot right
-    default:        drive(0, 0);           break;
+    case CMD_FWD:   drive( spd,  rspd); break;
+    case CMD_BACK:  drive(-spd, -rspd); break;
+    case CMD_LEFT:  drive(-spd,  spd);  break;
+    case CMD_RIGHT: drive( spd, -spd);  break;
+    default:        drive(0, 0);        break;
   }
 }
 
-// ---- Game scoring ----
+// Game scoring
 void addScore(int16_t points, const char *reason) {
   score += points;
   Serial.print(reason);
   Serial.print("  Score: ");
   Serial.println(score);
+}
+
+// A side went from clear to blocked: count it and apply the penalty
+void wallHit(const char *reason) {
+  bumpCount++;
+  addScore(BUMP_PENALTY, reason);
 }
 
 bool sameUid(const uint8_t *a, uint8_t sizeA, const uint8_t *b, uint8_t sizeB) {
@@ -155,6 +183,22 @@ int gemsCollected() {
     if (gemCollected[i]) n++;
   }
   return n;
+}
+
+// Tells the nav board which gem was collected, and how many gems there are now
+void sendGemEvent(uint8_t idx) {
+  uint8_t pkt[3] = {GEM_PACKET_TAG, idx, (uint8_t)gemsCollected()};
+  for (int i = 0; i < 3; i++) {
+    esp_now_send(senderMAC, pkt, 3);
+    delay(20);
+  }
+}
+
+// 0 = not reached, 1 = reached but gems missing, 2 = reached and eligible, 3 = exit awarded
+uint8_t exitState() {
+  if (exitAwarded) return 3;
+  if (!exitReached) return 0;
+  return exitEligible ? 2 : 1;
 }
 
 // Called for every card read. Gems score once each, only before the exit card.
@@ -185,6 +229,7 @@ void onCardRead(const uint8_t *uid, uint8_t size) {
         return;
       }
       gemCollected[i] = true;
+      sendGemEvent(i);
       addScore(GEM_POINTS, "New gem +100");
       return;
     }
@@ -209,16 +254,24 @@ void checkExitCode() {
   if (!exitAwarded) {
     exitAwarded = true;
     addScore(EXIT_POINTS, "Code correct after exit! +500");
+    if (timeTaken < 45)       addScore(400, "Time bonus +400");
+    else if (timeTaken < 90)  addScore(300, "Time bonus +300");
+    else if (timeTaken < 135) addScore(200, "Time bonus +200");
+    else if (timeTaken < 180) addScore(100, "Time bonus +100");
   }
 }
 
 void resetGame() {
   score = 0;
+  bumpCount = 0;
   for (int i = 0; i < GEM_COUNT; i++) gemCollected[i] = false;
   exitReached = false;
   exitEligible = false;
   exitAwarded = false;
   codeReceived = false;
+  terrainStop = false;
+  boostActive = false;
+  currentTerrain = TERRAIN_NONE;
   Serial.println("Game reset. Score: 0");
 }
 
@@ -233,7 +286,20 @@ void sendScore() {
   esp_now_send(senderMAC, pkt, 3);
 }
 
-// ---- Distance sensors ----
+// Sends bumps, gems and exit state to the nav board for the web page
+void sendStats() {
+  static unsigned long lastStats = 0;
+  unsigned long now = millis();
+  if (now - lastStats < SCORE_SEND_MS) return;
+  lastStats = now;
+  uint8_t pkt[5] = {STATS_PACKET_TAG,
+                    (uint8_t)(bumpCount & 0xFF), (uint8_t)(bumpCount >> 8),
+                    (uint8_t)gemsCollected(),
+                    exitState()};
+  esp_now_send(senderMAC, pkt, 5);
+}
+
+// Distance sensors
 bool updateBlock(bool blocked, uint16_t d, uint16_t stopMM, uint16_t resumeMM) {
   if (!blocked && d <= stopMM) return true;
   if (blocked && d > resumeMM) return false;
@@ -260,10 +326,10 @@ void updateDistances() {
   leftBlocked  = updateBlock(leftBlocked,  sensDist[SENSOR_LEFT],  LEFT_STOP_MM,  LEFT_RESUME_MM);
   rightBlocked = updateBlock(rightBlocked, sensDist[SENSOR_RIGHT], RIGHT_STOP_MM, RIGHT_RESUME_MM);
 
-  // Wall penalty: -20 each time a side goes from clear to blocked, whichever way the robot is moving
-  if (!wasFront && frontBlocked) addScore(BUMP_PENALTY, "Wall hit front -20");
-  if (!wasLeft  && leftBlocked)  addScore(BUMP_PENALTY, "Wall hit left -20");
-  if (!wasRight && rightBlocked) addScore(BUMP_PENALTY, "Wall hit right -20");
+  // Wall penalty: -20 each time a side goes from clear to blocked
+  if (!wasFront && frontBlocked) wallHit("Wall hit front -20");
+  if (!wasLeft  && leftBlocked)  wallHit("Wall hit left -20");
+  if (!wasRight && rightBlocked) wallHit("Wall hit right -20");
 
   reportDistance(sensDist[SENSOR_FRONT]);   // nav board uses the front reading
 
@@ -305,16 +371,16 @@ bool initToFs() {
   return allOk;
 }
 
-// ---- RFID (RC522) ----
+// RFID (RC522)
 bool initRfid() {
   Serial.println("=== RC522 RFID TEST ===");
 
   SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
 
-  mfrc522.PCD_Init();            // Init MFRC522
-  delay(4);                      // Some boards need more time after init to be ready
+  mfrc522.PCD_Init();
+  delay(4);
 
-  mfrc522.PCD_DumpVersionToSerial();   // Show details of PCD - MFRC522 Card Reader details
+  mfrc522.PCD_DumpVersionToSerial();
 
   byte v = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
   if (v == 0x00 || v == 0xFF) {        // no response = wiring problem
@@ -335,10 +401,7 @@ void readRfid() {
     Serial.println("RFID: waiting for card...");
   }
 
-  // No card present: nothing to read yet
   if (!mfrc522.PICC_IsNewCardPresent()) return;
-
-  // Select one of the cards
   if (!mfrc522.PICC_ReadCardSerial()) return;
 
   Serial.print("RFID card UID:");
@@ -348,13 +411,13 @@ void readRfid() {
   }
   Serial.println();
 
-  onCardRead(mfrc522.uid.uidByte, mfrc522.uid.size);   // gem or exit scoring
+  onCardRead(mfrc522.uid.uidByte, mfrc522.uid.size);
 
   mfrc522.PICC_HaltA();         // stop talking to this card so it isn't read again right away
   mfrc522.PCD_StopCrypto1();
 }
 
-// ---- Color ----
+// Color
 void calibrateWhite() {
   Serial.println("Place a WHITE card in front of the sensor. Starting in 5 s...");
   delay(5000);
@@ -414,7 +477,7 @@ void sendColor(uint8_t code) {
   esp_now_send(senderMAC, pkt, 2);
 }
 
-// ---- Status line (once per second) ----
+// Status line (once per second)
 void printStatus() {
   Serial.print("Front: ");
   Serial.print(sensDist[SENSOR_FRONT]);
@@ -448,21 +511,67 @@ void printStatus() {
   sendColor(colorCode(name));
 }
 
-// ---- ESP-NOW receive ----
+// ESP-NOW receive from nav board
 void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
-  if (len == 1 && data[0] == CODE_OK_TAG) {
-    codeReceived = true;                    // handled in loop()
+  if (len == 3 && data[0] == CODE_OK_TAG) {
+    timeTaken = data[1] | (data[2] << 8);
+    codeReceived = true;
     return;
   }
-  if (len == 1 && data[0] <= CMD_RIGHT) {
-    currentCmd = data[0];
-    lastRx = millis();
+  if (len != 1 || data[0] > CMD_RIGHT) return;
+  if (terrainStop || boostActive) return;    // red or blue action running
+
+  currentCmd = data[0];
+  lastRx = millis();
+}
+
+void startRedStop() {
+  terrainStop = true;
+  terrainStopStart = millis();
+  Serial.println("RED tile: stopping for 5 s");
+}
+
+void startBlueBoost() {
+  boostActive = true;
+  boostStart = millis();
+  Serial.println("BLUE tile: forward boost speed 180 for 1 s");
+}
+
+void updateTerrainTimers() {
+  unsigned long now = millis();
+  if (terrainStop && now - terrainStopStart >= RED_STOP_MS) terrainStop = false;
+  if (boostActive && now - boostStart >= BLUE_BOOST_MS) boostActive = false;
+}
+
+void checkTerrain() {
+  unsigned long now = millis();
+  if (now - lastColorCheck < COLOR_CHECK_MS) return;
+  lastColorCheck = now;
+
+  uint16_t a, r, g, b;
+  // reading from 4 channels: ambient, red, green, blue
+  bool readOk = apds.readAmbientLight(a) && apds.readRedLight(r) && apds.readGreenLight(g) && apds.readBlueLight(b);
+  if (!readOk) return;
+
+  String name = classifyColor(r, g, b);
+  if (name == "Red") {
+    if (currentTerrain != TERRAIN_RED) {
+      currentTerrain = TERRAIN_RED;
+      startRedStop();
+    }
+  } else if (name == "Blue") {
+    if (currentTerrain != TERRAIN_BLUE) {
+      currentTerrain = TERRAIN_BLUE;
+      startBlueBoost();
+    }
+  } else {
+    currentTerrain = TERRAIN_NONE;
   }
 }
 
 void setup() {
   Serial.begin(115200);
-  delay(2000);                              // give the USB serial monitor time to connect
+  delay(2000);
 
   pinMode(AIN1, OUTPUT);
   pinMode(AIN2, OUTPUT);
@@ -530,7 +639,7 @@ void loop() {
     if (c == 'z') resetGame();
   }
 
-  // Stop if the nav board has gone quiet
+  // Stop if no input from nav board
   if (now - lastRx > TIMEOUT_MS) currentCmd = CMD_STOP;
 
   if (now - lastDistRead >= DIST_READ_MS) {
@@ -538,7 +647,9 @@ void loop() {
     updateDistances();
   }
 
-  readRfid();   // check for a card on every loop pass
+  updateTerrainTimers();
+  checkTerrain();
+  readRfid();
 
   if (now - lastPrint >= PRINT_MS) {
     lastPrint = now;
@@ -547,6 +658,7 @@ void loop() {
 
   checkExitCode();
   sendScore();
+  sendStats();
   applyCommand(currentCmd);
   delay(10);
 }
