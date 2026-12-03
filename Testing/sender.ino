@@ -1,3 +1,4 @@
+#include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
@@ -29,12 +30,15 @@ const uint8_t STATS_PACKET_TAG = 0xB1;       // bumps, gems and exit state
 const uint8_t SIDE_PACKET_TAG = 0xE0;        // left/right distances and blocked flags
 const uint8_t CODE_OK_TAG = 0xD0;            // sent to the motor board when the code is correct
 const uint8_t GEM_PACKET_TAG = 0xB2;         // a gem was collected: gem index and total
-const uint8_t AUTO_START_TAG = 0xF0;         // sent to the motor board on a button press (no payload)
+const uint8_t AUTO_START_TAG = 0xF0;         // sent to the motor board on a short press
+const uint8_t RESET_GAME_TAG = 0xF1;         // sent to the motor board on a long press
 
-// Pushbutton on GPIO 6: starts the autonomous run on the motor board (wired to GND)
+// Pushbutton on GPIO 6: autonomous start or game reset (wired to GND)
 const uint8_t AUTO_BUTTON_PIN = 6;
 bool autoBtnLast = HIGH;                     // INPUT_PULLUP: HIGH = released
 unsigned long autoBtnChangeMs = 0;
+unsigned long buttonPressStart = 0;
+const unsigned long RESET_HOLD_MS = 2000;
 
 const uint16_t STOP_DIST_MM = 40;            // no forward at or below this distance
 const unsigned long DIST_MAX_AGE_MS = 1000;  // older reading counts as missing
@@ -54,13 +58,15 @@ bool keypadOK = false;
 uint8_t stableCount[12] = {0};   // consecutive reads each pad has been touched
 uint16_t reported = 0;           // pads already reported as pressed
 
-#define BUZZER_PIN 2
-#define POT_PIN 1
-bool winMode = false;            // true after a correct code, until Clear
-int lastFreq = 0;
+#define BUZZER_PIN 1
+#define POT_PIN 2
+// Feedback is updated from loop() and timed web commands.
+uint32_t feedbackReset = 0; // incremented on a game reset
+uint32_t feedbackMute = 0;  // incremented when Clear is pressed
 
 // Game state from the motor board
 volatile int16_t gameScore = 0;
+volatile int16_t highScore = 0;
 volatile bool scoreChanged = false;
 volatile uint16_t bumpCount = 0;
 volatile uint8_t gemsFound = 0;
@@ -172,10 +178,12 @@ void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
     leftDistMM = data[1] | (data[2] << 8);
     rightDistMM = data[3] | (data[4] << 8);
     blockFlags = data[5];
-  } else if (len == 3 && data[0] == SCORE_PACKET_TAG) {
+  } else if (len == 5 && data[0] == SCORE_PACKET_TAG) {
     int16_t s = (int16_t)(data[1] | (data[2] << 8));
-    if (s != gameScore) {                    // ignore repeats of the same score
+    int16_t h = (int16_t)(data[3] | (data[4] << 8));
+    if (s != gameScore || h != highScore) {   // ignore repeats if both scores are unchanged
       gameScore = s;
+      highScore = h;
       scoreChanged = true;                   // drawn from loop(), not from this callback
     }
   } else if (len == 5 && data[0] == STATS_PACKET_TAG) {
@@ -227,11 +235,23 @@ void printStatus() {
   Serial.println(lastColorSeen == 255 ? "none" : colorName(lastColorSeen));
 }
 
+// Service sound, volume and RGB during the existing command delays.
+void updateFeedback();
+void feedbackDelay(unsigned long ms) {
+  unsigned long start = millis();
+  while (millis() - start < ms) {
+    updateFeedback();
+    unsigned long elapsed = millis() - start;
+    if (elapsed >= ms) break;
+    delay(min(10UL, ms - elapsed));
+  }
+}
+
 void sendStopBurst() {
   uint8_t stop = CMD_STOP;
   for (int i = 0; i < 5; i++) {
     esp_now_send(receiverMAC, &stop, 1);
-    delay(50);
+    feedbackDelay(50);
   }
 }
 
@@ -249,7 +269,7 @@ bool runTimed(uint8_t cmd, unsigned long ms) {
       return false;
     }
     esp_now_send(receiverMAC, &cmd, 1);
-    delay(50);
+    feedbackDelay(50);
   }
   sendStopBurst();
   return true;
@@ -259,6 +279,8 @@ bool runTimed(uint8_t cmd, unsigned long ms) {
 String statsJson() {
   String s = "{\"score\":";
   s += (int)gameScore;
+  s += ",\"highScore\":";
+  s += (int)highScore;
   s += ",\"bumps\":";
   s += (int)bumpCount;
   s += ",\"gems\":";
@@ -312,6 +334,7 @@ void sendPage(WiFiClient &client, const String &message, bool isError) {
   client.println("  fetch('/stats').then(function(r){return r.json();}).then(function(d){");
   client.println("    document.getElementById('stats').innerHTML =");
   client.println("      '<p>Score: <b>' + d.score + '</b></p>' +");
+  client.println("      '<p>High Score: <b>' + d.highScore + '</b></p>' +");
   client.println("      '<p>Wall bumps: <b>' + d.bumps + '</b></p>' +");
   client.println("      '<p>RFID gems collected: <b>' + d.gems + ' / 4</b></p>' +");
   client.println("      '<p>Code: <b>' + d.code + '</b></p>' +");
@@ -332,6 +355,7 @@ void handleClient() {
   String requestLine = "";
   unsigned long start = millis();
   while (client.connected() && millis() - start < 1000) {
+    updateFeedback();
     if (client.available()) {
       String line = client.readStringUntil('\n');
       line.trim();
@@ -441,32 +465,204 @@ void drawMessage() {
   }
 }
 
-// Score at the bottom of the screen
+// Current score and high score at the bottom of the screen
 void drawScore() {
   tft.fillRect(0, 205, 240, 35, ST77XX_BLACK);
   tft.setTextSize(2);
   tft.setTextColor(ST77XX_YELLOW, ST77XX_BLACK);
-  tft.setCursor(20, 212);
+  tft.setCursor(20, 205);
   tft.print("Score: ");
   tft.print((int)gameScore);
+
+  tft.setTextColor(ST77XX_WHITE, ST77XX_BLACK);
+  tft.setCursor(20, 223);
+  tft.print("High Score: ");
+  tft.print((int)highScore);
 }
 
-// Buzzer
-// After a correct code, the buzzer sounds and the pot sets its pitch.
-// Clear (pad 11) stops it.
-void updateWinTone() {
-  if (!winMode) return;
-  int freq = map(analogRead(POT_PIN), 0, 4095, 262, 1047);   // about C4 to C6
-  if (abs(freq - lastFreq) > 5) {        // retune only when the pot moves
-    tone(BUZZER_PIN, freq);
-    lastFreq = freq;
+// ---------- Buzzer and RGB feedback ----------
+// Existing GPIO 2 buzzer and GPIO 1 pot. Requires Arduino ESP32 core 3.x.
+// Assumes a passive piezo or a suitable speaker driver, not an active buzzer.
+// Each step has a fixed pitch and length. The pot controls PWM duty only.
+struct SoundStep {
+  uint16_t hz;
+  uint16_t ms;
+};
+
+const SoundStep DROID_SOUND[] = {{1050,65},{0,30},{1640,65},{1180,70},{1900,95}};
+const SoundStep GEM_SOUND[] = {{880,75},{0,25},{1320,90}};
+const SoundStep BUMP_SOUND[] = {{330,100}};
+const SoundStep EXIT_SOUND[] = {{660,120},{0,40},{990,180}};
+const SoundStep WIN_SOUND[] = {{523,100},{659,100},{784,120},{1047,320}};
+
+// Onboard RGB LED: GPIO 38 matches the Droid S3 board.
+// Use 48 instead if the Sender is an older DevKitC-1 v1.0.
+const uint8_t FEEDBACK_RGB_PIN = 38;
+
+void setFeedbackRGB(uint8_t r, uint8_t g, uint8_t b) {
+  static uint32_t last = 0xFFFFFFFF;
+  uint32_t rgb = ((uint32_t)r << 16) | ((uint32_t)g << 8) | b;
+  if (rgb != last) {
+    rgbLedWrite(FEEDBACK_RGB_PIN, r, g, b);
+    last = rgb;
   }
 }
 
+// Priority: win > exit > gem > wall > casual droid sounds.
+// Initialize PWM and RGB once in setup().
+bool audioOK = false;
+void setupFeedback() {
+  analogReadResolution(12);
+  pinMode(POT_PIN, INPUT);
+  audioOK = ledcAttach(BUZZER_PIN, 1000, 10);
+  Serial.print("Buzzer PWM initialized: ");
+  Serial.println(audioOK);
+  Serial.print("Pot ADC: ");
+  Serial.println(analogRead(POT_PIN));
+  if (audioOK) ledcWrite(BUZZER_PIN, 0);
+  setFeedbackRGB(0, 0, 0);
+}
+
+// Run one update at a time; static variables retain the current note and events.
+void updateFeedback() {
+  static uint32_t lastUpdate = 0;
+  uint32_t now = millis();
+  if (now - lastUpdate < 10) return;
+  lastUpdate = now;
+
+  static const SoundStep *sound = nullptr;
+  static size_t length = 0, step = 0;
+  static uint8_t priority = 0;
+  static uint32_t stepStart = 0, bumpFlashStart = 0, winFlashStart = 0;
+  static bool bumpFlash = false, winFlash = false;
+  static uint32_t seenReset = feedbackReset, seenMute = feedbackMute;
+  static uint32_t lastDroid = millis();
+  static uint8_t oldGems = 0, oldExit = 0;
+  static bool oldWin = false;
+  static uint16_t oldBumps = 0;
+  static int filteredPot = analogRead(POT_PIN);
+  static uint16_t lastHz = 0;
+  static uint32_t lastDuty = 0;
+
+  auto play = [&](const SoundStep *notes, size_t n, uint8_t p, uint32_t now) {
+    if (sound && p < priority) return;
+    sound = notes;
+    length = n;
+    step = 0;
+    stepStart = now;
+    priority = p;
+  };
+
+  uint8_t gems = gemsFound, exit = exitState, color = lastColorSeen;
+  uint16_t bumps = bumpCount;
+  // Feedback follows the existing LCD success indication, or confirmed escape.
+  // This does not award any points or change the Droid's escape rules.
+  bool won = gameDone || exit == 3;
+  bool playingGame = gameStart != 0 && !won;
+
+  if (feedbackReset != seenReset) {
+    seenReset = feedbackReset;
+    sound = nullptr;
+    priority = 0;
+    bumpFlash = false;
+    winFlash = false;
+    oldGems = gems;
+    oldBumps = bumps;
+    oldExit = exit;
+    oldWin = won;
+    lastDroid = now;
+  }
+  if (feedbackMute != seenMute) {
+    seenMute = feedbackMute;
+    sound = nullptr;
+    priority = 0;
+    lastDuty = 0xFFFFFFFF; // force PWM update after immediate mute
+  }
+
+  // Events are checked from the existing ESP-NOW game data, not packet repeats.
+  // RGB flashes are independent of sound priority so a bump is still visible.
+  if (playingGame && bumps > oldBumps) {
+    bumpFlash = true;
+    bumpFlashStart = now;
+  }
+  if (won && !oldWin) {
+    winFlash = true;
+    winFlashStart = now;
+    bumpFlash = false;
+    play(WIN_SOUND, sizeof(WIN_SOUND)/sizeof(WIN_SOUND[0]), 6, now);
+  } else if (!won && (exit == 1 || exit == 2) && oldExit == 0) {
+    play(EXIT_SOUND, sizeof(EXIT_SOUND)/sizeof(EXIT_SOUND[0]), 5, now);
+  } else if (!won && gems > oldGems) {
+    play(GEM_SOUND, sizeof(GEM_SOUND)/sizeof(GEM_SOUND[0]), 4, now);
+  } else if (playingGame && bumps > oldBumps) {
+    play(BUMP_SOUND, sizeof(BUMP_SOUND)/sizeof(BUMP_SOUND[0]), 3, now);
+  }
+  oldGems = gems;
+  oldExit = exit;
+  oldWin = won;
+  oldBumps = bumps;
+
+  // Casual droid chatter while the game is running, not on every motor command.
+  if (!playingGame) lastDroid = now;
+  else if (!sound && now - lastDroid >= 6500) {
+    play(DROID_SOUND, sizeof(DROID_SOUND)/sizeof(DROID_SOUND[0]), 1, now);
+    lastDroid = now;
+  }
+
+  // Advance the sound without delay() between notes.
+  while (sound && now - stepStart >= sound[step].ms) {
+    stepStart += sound[step].ms;
+    if (++step >= length) {
+      sound = nullptr;
+      priority = 0;
+    }
+  }
+  uint16_t hz = sound ? sound[step].hz : 0;
+
+  // Read the pot during every note, including the win and exit melodies.
+  // 0% = no PWM; 100% = 50% duty. Frequency is independent of the pot.
+  filteredPot = (3 * filteredPot + analogRead(POT_PIN)) / 4;
+  uint32_t duty = (uint32_t)map(constrain(filteredPot, 0, 4095), 0, 4095, 0, 512);
+  if (filteredPot < 24 || hz == 0) duty = 0;
+  if (audioOK) {
+    if (hz != 0 && hz != lastHz) {
+      ledcWrite(BUZZER_PIN, 0);
+      ledcChangeFrequency(BUZZER_PIN, hz, 10);
+      ledcWrite(BUZZER_PIN, duty);
+    } else if (duty != lastDuty) {
+      ledcWrite(BUZZER_PIN, duty);
+    }
+  }
+  lastHz = hz;
+  lastDuty = duty;
+
+  // Simple RGB feedback: win > wall bump > terrain > normal play.
+  // Terrain colors remain on while the latest color reading reports that tile.
+  if (bumpFlash && now - bumpFlashStart >= 400) bumpFlash = false;
+  if (winFlash && now - winFlashStart >= 3200) winFlash = false;
+
+  if (won) {
+    if (winFlash) {
+      bool on = ((now - winFlashStart) / 200) % 2 == 0;
+      setFeedbackRGB(0, on ? 40 : 0, 0); // flash green on win
+    } else setFeedbackRGB(0, 0, 0);      // finished
+  } else if (gameStart == 0) {
+    setFeedbackRGB(0, 0, 0);              // idle or reset
+  } else if (bumpFlash) {
+    setFeedbackRGB(40, 0, 0);            // wall bump: red
+  } else if (color == 1) {
+    setFeedbackRGB(40, 12, 0);           // burning: orange
+  } else if (color == 3) {
+    setFeedbackRGB(0, 0, 40);            // icy: blue
+  } else {
+    setFeedbackRGB(0, 25, 0);            // normal play: green
+  }
+}
+
+// Retain the existing Clear/reset call sites. No continuous win tone anymore.
 void stopWinTone() {
-  winMode = false;
-  lastFreq = 0;
-  noTone(BUZZER_PIN);
+  ++feedbackMute;
+  if (audioOK) ledcWrite(BUZZER_PIN, 0);
 }
 
 // Tells the motor board the code was correct, plus the elapsed seconds. Sent a few times in case one is lost.
@@ -474,7 +670,7 @@ void sendCodeOk(uint16_t secs) {
   uint8_t pkt[3] = {CODE_OK_TAG, (uint8_t)(secs & 0xFF), (uint8_t)(secs >> 8)};
   for (int i = 0; i < 3; i++) {
     esp_now_send(receiverMAC, pkt, 3);
-    delay(30);
+    feedbackDelay(30);
   }
 }
 
@@ -494,8 +690,7 @@ void handleKey(char k) {
       resultColor = ok ? ST77XX_GREEN : ST77XX_RED;
       Serial.println(ok ? "Result: correct" : "Result: wrong");
       if (ok) {
-        winMode = true;
-        lastFreq = 0;
+        // Win feedback follows the correct PIN indication; scoring stays on the Droid.
         gameDoneMs = elapsedMs();
         gameDone = true;
         sendCodeOk((uint16_t)(gameDoneMs / 1000));
@@ -537,17 +732,83 @@ void checkKeypad() {
   }
 }
 
-// Sends one start packet on a press (button wired to GND)
+// Reset the nav board's game state
+void resetLocalGame() {
+  activeCmd = CMD_STOP;
+  gameScore = 0;
+  bumpCount = 0;
+  gemsFound = 0;
+  exitState = 0;
+  lastColorSeen = 255;
+
+  // Clear entered and revealed codes
+  count = 0;
+  entered[0] = '\0';
+  revealedCount = 0;
+  strcpy(revealed, "____");
+
+  resultMsg = "";
+  resultColor = ST77XX_WHITE;
+
+  // Reset the game timer
+  gameStart = 0;
+  gameDone = false;
+  gameDoneMs = 0;
+  lastTimerSecs = 0xFFFFFFFF;
+
+  // Stop feedback and clear its event history
+  ++feedbackReset;
+  stopWinTone();
+  setFeedbackRGB(0, 0, 0);
+
+  // Redraw the screen
+  drawTitle();
+  drawDigits();
+  drawMessage();
+  drawTimer();
+  drawScore();
+
+  Serial.println("Local game reset");
+  Serial.print("High score retained: ");
+  Serial.println(highScore);
+}
+
+// Short press: start autonomous. Long press: reset game (button wired to GND)
 void checkAutoButton() {
   bool level = digitalRead(AUTO_BUTTON_PIN);
+  unsigned long now = millis();
+
+  // Debounce the button before accepting a change
+  static bool lastRaw = HIGH;
+  if (level != lastRaw) {
+    lastRaw = level;
+    autoBtnChangeMs = now;
+  }
+  if (now - autoBtnChangeMs < 50) return;
   if (level == autoBtnLast) return;
-  if (millis() - autoBtnChangeMs < 50) return;     // debounce
-  autoBtnChangeMs = millis();
   autoBtnLast = level;
+
   if (level == LOW) {
-    uint8_t tag = AUTO_START_TAG;
-    esp_now_send(receiverMAC, &tag, 1);
-    Serial.println("Autonomous start sent");
+    buttonPressStart = now;
+  } else {
+    unsigned long duration = now - buttonPressStart;
+    if (duration >= RESET_HOLD_MS) {
+      // Long press: reset game on both boards
+      activeCmd = CMD_STOP;
+      uint8_t tag = RESET_GAME_TAG;
+      // Repeat the existing reset packet in case one transmission is lost.
+      for (int i = 0; i < 3; i++) {
+        esp_now_send(receiverMAC, &tag, 1);
+        delay(30);
+      }
+      resetLocalGame();
+      Serial.println("Game reset packets sent (receiver reset not confirmed)");
+    } else {
+      // Short press: start autonomous
+      uint8_t tag = AUTO_START_TAG;
+      esp_now_send(receiverMAC, &tag, 1);
+      Serial.println("Autonomous start sent");
+    }
   }
 }
 
@@ -620,13 +881,14 @@ void setup() {
     while (true) delay(10);
   }
   Serial.println("Sender ready");
+
+  setupFeedback();
 }
 
 void loop() {
   handleClient();
   checkKeypad();
   checkAutoButton();
-  updateWinTone();
 
   if (scoreChanged) {
     scoreChanged = false;
@@ -659,5 +921,5 @@ void loop() {
     Serial.println(cmd);
     lastPrinted = cmd;
   }
-  delay(20);
+  feedbackDelay(20);
 }
