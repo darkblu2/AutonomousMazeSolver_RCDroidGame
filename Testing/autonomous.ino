@@ -5,12 +5,12 @@
 #define telem(...) ((void)0)
 
 // ---------- Autonomous speeds (renamed from SPEED/RIGHT_SPEED to avoid clashes) ----------
-const int AUTO_SPEED = 128;
-const int AUTO_RIGHT_SPEED = 151;
+const int AUTO_SPEED = 140;
+const int AUTO_RIGHT_SPEED = 165;
 
 // ---------- Timing ----------
 const int CELL_MM = 310;            // 31 cm cell, for reference
-const int TILE_MS = 750;            // time to drive one cell
+const int TILE_MS = 600;            // time to drive one cell
 const int CELL_STOP_MS = 5000;      // pause after each cell's readings
 const int LOOP_MS = 20;             // sensor check interval during a move
 const int START_DELAY_MS = 5000;    // LED red: time to place the car at the start cell
@@ -19,7 +19,7 @@ const int SETTLE_READS = 3;         // fresh readings taken at each cell before 
 
 // ---------- IMU turning ----------
 const int IMU_SIGN = 1;                      // set to -1 if a left turn reads negative
-const float TURN_TARGET_DEG = 54.5;          // gyro amount per 90-degree turn, before tilt correction
+const float TURN_TARGET_DEG = 51;          // gyro amount per 90-degree turn, before tilt correction
 const float TURN_TILT_GAIN = 1.0;            // how much of the measured off-grid error to correct in the turn
 const float TURN_MIN_DEG = 50.0;             // smallest turn allowed after tilt correction
 const float TURN_MAX_DEG = 60.0;             // largest turn allowed after tilt correction
@@ -36,7 +36,7 @@ const int REZERO_MS = 500;                   // how long to sample the still gyr
 const float REZERO_MAX_CHANGE = 0.5;         // ignore a new bias that differs by more than this (deg/s)
 
 // ---------- Straightening (once stopped) ----------
-const float DRIFT_TOL_DEG = 3.0;    // heading error allowed after a forward drive
+const float DRIFT_TOL_DEG = 1.5;    // heading error allowed after a forward drive
 const int SETTLE_MS = 300;          // wait for the car to stop before checking
 const int PULSE_MS = 50;            // starting length of one correction pulse
 const int MIN_PULSE_MS = 20;        // shortest correction pulse allowed
@@ -460,7 +460,10 @@ float centerError(bool& valid) {
 
 void nudgeSideways(bool toLeft) {
   turn90(toLeft, NUDGE_DEG);
-  drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
+  float err = offGrid();                          // + = drifting left
+  int corr = (int)(err * 4.0);                    // gain: raise if slow to correct, lower if it wobbles
+  int rightPwm = constrain(AUTO_RIGHT_SPEED + corr, 0, 255);
+  drive(AUTO_SPEED, rightPwm);
   unsigned long t0 = millis();
   while (millis() - t0 < NUDGE_MS) {
     updateHeading();
@@ -501,7 +504,11 @@ void backOffIfTooClose() {
     if (!ok || f >= FRONT_MIN_MM) return;
     telem("ACT back to correct, front %.0f mm, moving back %d ms", f, BACK_STEP_MS);
     drive(-BACK_SPEED, -BACK_RIGHT_SPEED);
-    delay(BACK_STEP_MS);
+    unsigned long t0 = millis();
+    while (millis() - t0 < BACK_STEP_MS) {
+      updateHeading();
+      delay(5);
+    }
     stopMotors();
   }
 }
@@ -514,7 +521,11 @@ void forwardToWall() {
     if (!ok || f <= FRONT_MAX_MM || f > FRONT_SEEN_MM) return;
     telem("ACT forward to correct, front %.0f mm, moving forward %d ms", f, FORWARD_STEP_MS);
     drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
-    delay(FORWARD_STEP_MS);
+    unsigned long t0 = millis();
+    while (millis() - t0 < FORWARD_STEP_MS) {
+      updateHeading();
+      delay(5);
+    }
     stopMotors();
   }
 }
