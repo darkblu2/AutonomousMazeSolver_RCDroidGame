@@ -1,0 +1,171 @@
+13:49:53 [S3] ACT straight, off grid -0.2 deg
+13:49:54 [S3] CELL (1,3) facing (0,3): F=343(open) L=87(wall) R=124(wall)
+13:49:59 [S3] ACT moving forward into cell, up to 875 ms
+13:49:59 [S3] ACT straight at 125 ms (F=339 L=85 R=122) off grid -0.0
+13:49:59 [S3] ACT straight at 271 ms (F=344 L=87 R=121) off grid +2.6
+13:49:59 [S3] ACT straight at 417 ms (F=326 L=88 R=119) off grid +3.1
+13:49:59 [S3] ACT straight at 563 ms (F=299 L=86 R=116) off grid +3.7
+13:50:00 [S3] ACT straight at 709 ms (F=265 L=87 R=263) off grid +3.6
+13:50:00 [S3] ACT straight at 855 ms (F=233 L=90 R=440) off grid +2.5
+13:50:00 [S3] ACT stop, cell done after 875 ms
+13:50:01 [S3] ACT back to correct, front 69 mm, moving back 100 ms
+13:50:03 [S3] ACT straight, off grid +0.6 deg
+13:50:03 [S3] ACT centering skipped, need both side walls
+13:50:04 [S3] FWD (0,3) facing (-1,3): F=83(wall) L=87(wall) R=441(weak)
+13:50:04 [S3] ACT moved to (0,3)
+13:50:06 [S3] ACT straight, off grid +1.1 deg
+13:50:06 [S3] CELL (0,3) facing (-1,3): F=86(wall) L=88(wall) R=445(weak)
+13:50:11 [S3] go east from (0,3)
+13:50:11 [S3] ACT turn right, now facing east
+13:50:11 [S3] ACT turning right 56.0 deg (off grid +2.5)
+13:50:12 [S3] ACT turned right, gyro 56.5 deg
+13:50:12 [S3] ACT off grid +16.8 deg, pulse right 50 ms
+13:50:13 [S3] ACT off grid +15.1 deg, pulse right 50 ms
+13:50:13 [S3] ACT off grid +13.0 deg, pulse right 50 ms
+13:50:14 [S3] ACT off grid +11.7 deg, pulse right 50 ms
+13:50:15 [S3] ACT off grid +10.4 deg, pulse right 50 ms
+13:50:16 [S3] ACT off grid +8.7 deg, pulse right 50 ms
+13:50:16 [S3] ACT off grid +7.3 deg, pulse right 50 ms
+13:50:17 [S3] ACT off grid +6.0 deg, pulse right 50 ms
+13:50:18 [S3] ACT off grid +4.9 deg, pulse right 50 ms
+13:50:18 [S3] ACT off grid +3.6 deg, pulse right 50 ms
+13:50:19 [S3] ACT off grid +2.3 deg, pulse right 50 ms
+13:50:20 [S3] ACT off grid +1.6 deg, pulse right 50 ms
+13:50:20 [S3] ACT straight, off grid +1.1 deg
+13:50:21 [S3] ACT reoriented, off grid +1.1 deg
+13:50:21 [S3] TURN (0,3) facing (0,4): F=412(weak) L=171(wall) R=613(weak)
+13:50:21 [S3] ACT moving forward into cell, up to 875 ms
+13:50:21 [S3] ACT straight at 125 ms (F=413 L=173 R=600) off grid +1.1
+13:50:22 [S3] ACT straight at 271 ms (F=411 L=172 R=606) off grid +2.9
+13:50:22 [S3] ACT straight at 417 ms (F=395 L=165 R=609) off grid +3.6
+13:50:22 [S3] ACT straight at 563 ms (F=369 L=167 R=633) off grid +5.2
+13:50:22 [S3] ACT straight at 709 ms (F=337 L=164 R=630) off grid +6.4
+13:50:22 [S3] ACT straight at 855 ms (F=309 L=168 R=252) off grid +6.9
+13:50:22 [S3] ACT stop, cell done after 875 ms
+13:50:24 [S3] ACT forward to correct, front 144 mm, moving forward 100 ms
+13:50:25 [S3] ACT forward to correct, front 138 mm, moving forward 100 ms
+13:50:25 [S3] ACT forward to correct, front 132 mm, moving forward 100 ms
+13:50:26 [S3] ACT forward to correct, front 127 mm, moving forward 100 ms
+13:50:26 [S3] ACT off grid +4.1 deg, pulse right 50 ms
+13:50:27 [S3] ACT straight, off grid +2.4 deg
+13:50:28 [S3] ACT centering skipped, need both side walls
+13:50:29 [S3] FWD (0,4) facing (0,5): F=120(wall) L=159(wall) R=554(weak)
+13:50:29 [S3] ACT moved to (0,4)
+13:50:30 [S3] ACT forward to correct, front 118 mm, moving forward 100 ms
+13:50:30 [S3] ACT forward to correct, front 114 mm, moving forward 100 ms
+13:50:31 [S3] ACT forward to correct, front 110 mm, moving forward 100 ms
+13:50:31 [S3] ACT forward to correct, front 105 mm, moving forward 100 ms
+13:50:32 [S3] ACT off grid +3.1 deg, pulse right 50 ms
+13:50:32 [S3] ACT straight, off grid +1.6 deg
+13:50:33 [S3] CELL (0,4) facing (0,5): F=100(wall) L=153(wall) R=612(weak)
+13:50:38 [S3] go down from (0,4)
+13:50:38 [S3] ACT turn right, now facing down
+13:50:38 [S3] ACT turning right 55.0 deg (off grid +1.3)
+13:50:39 [S3] ACT turned right, gyro 55.9 deg
+13:50:39 [S3] ACT off grid +18.3 deg, pulse right 50 ms
+13:50:40 [S3] ACT off grid +16.5 deg, pulse right 50 ms
+13:50:40 [S3] ACT off grid +14.9 deg, pulse right 50 ms
+13:50:41 [S3] ACT off grid +13.8 deg, pulse right 50 ms
+13:50:42 [S3] ACT off grid +12.9 deg, pulse right 50 ms
+13:50:42 [S3] ACT off grid +12.4 deg, pulse right 50 ms
+13:50:43 [S3] ACT off grid +11.8 deg, pulse right 50 ms
+13:50:44 [S3] ACT off grid +10.8 deg, pulse right 50 ms
+13:50:44 [S3] ACT off grid +9.7 deg, pulse right 50 ms
+13:50:45 [S3] ACT off grid +9.1 deg, pulse right 50 ms
+13:50:46 [S3] ACT off grid +8.7 deg, pulse right 60 ms
+13:50:46 [S3] ACT off grid +8.3 deg, pulse right 70 ms
+13:50:47 [S3] ACT off grid +7.5 deg, pulse right 70 ms
+13:50:48 [S3] ACT off grid +5.9 deg, pulse right 70 ms
+13:50:49 [S3] ACT off grid +4.1 deg, pulse right 70 ms
+13:50:49 [S3] ACT off grid +2.1 deg, pulse right 70 ms
+13:50:50 [S3] ACT straight, off grid +0.0 deg
+13:50:50 [S3] ACT reoriented, off grid +0.0 deg
+13:50:51 [S3] TURN (0,4) facing (1,4): F=327(weak) L=188(wall) R=360(open)
+13:50:51 [S3] ACT moving forward into cell, up to 875 ms
+13:50:51 [S3] ACT straight at 125 ms (F=323 L=186 R=363) off grid +0.1
+13:50:51 [S3] ACT straight at 271 ms (F=326 L=190 R=362) off grid +0.1
+13:50:51 [S3] ACT straight at 417 ms (F=345 L=194 R=358) off grid +0.5
+13:50:52 [S3] ACT straight at 563 ms (F=373 L=194 R=360) off grid +1.6
+13:50:52 [S3] ACT straight at 709 ms (F=463 L=200 R=34) off grid +3.2
+13:50:52 [S3] ACT straight at 855 ms (F=531 L=202 R=30) off grid +2.7
+13:50:52 [S3] ACT stop, cell done after 875 ms
+13:50:54 [S3] ACT straight, off grid -0.6 deg
+13:50:54 [S3] CRASH RIGHT 15 mm, backing up
+13:50:55 [S3] CRASH RIGHT pivot left, 14 mm, 50 ms
+13:50:55 [S3] CRASH RIGHT pivot left, 10 mm, 50 ms
+13:50:55 [S3] CRASH RIGHT pivot left, 14 mm, 50 ms
+13:50:56 [S3] CRASH RIGHT pivot left, 13 mm, 50 ms
+13:50:56 [S3] CRASH RIGHT pivot left, 14 mm, 50 ms
+13:50:56 [S3] CRASH RIGHT pivot left, 16 mm, 50 ms
+13:50:57 [S3] CRASH RIGHT pivot left, 15 mm, 50 ms
+13:50:57 [S3] CRASH RIGHT pivot left, 17 mm, 50 ms
+13:50:57 [S3] CRASH RIGHT pivot left, 18 mm, 50 ms
+13:50:58 [S3] CRASH RIGHT pivot left, 19 mm, 50 ms
+13:50:58 [S3] CRASH RIGHT pivot left, 22 mm, 50 ms
+13:50:58 [S3] CRASH RIGHT pivot left, 22 mm, 50 ms
+13:50:59 [S3] CRASH RIGHT pivot left, 25 mm, 50 ms
+13:50:59 [S3] CRASH RIGHT pivot left, 25 mm, 50 ms
+13:50:59 [S3] CRASH RIGHT pivot left, 29 mm, 50 ms
+13:51:00 [S3] CRASH RIGHT pivot left, 28 mm, 50 ms
+13:51:00 [S3] CRASH RIGHT pivot left, 34 mm, 50 ms
+13:51:00 [S3] CRASH RIGHT pivot left, 32 mm, 50 ms
+13:51:01 [S3] CRASH RIGHT pivot left, 34 mm, 50 ms
+13:51:01 [S3] CRASH RIGHT recovered, 36 mm
+13:51:01 [S3] CRASH recovered, forward 2 pulses
+13:51:02 [S3] ACT off center +21 mm
+13:51:03 [S3] FWD (1,4) facing (2,4): F=494(weak) L=164(wall) R=48(wall)
+13:51:03 [S3] ACT moved to (1,4)
+13:51:04 [S3] ACT off grid +40.0 deg, pulse right 50 ms
+13:51:05 [S3] ACT off grid +38.2 deg, pulse right 50 ms
+13:51:06 [S3] ACT off grid +36.3 deg, pulse right 50 ms
+13:51:06 [S3] ACT off grid +35.0 deg, pulse right 50 ms
+13:51:07 [S3] ACT off grid +33.3 deg, pulse right 50 ms
+13:51:08 [S3] ACT off grid +31.8 deg, pulse right 50 ms
+13:51:08 [S3] ACT off grid +30.5 deg, pulse right 50 ms
+13:51:09 [S3] ACT off grid +29.4 deg, pulse right 50 ms
+13:51:10 [S3] ACT off grid +28.5 deg, pulse right 50 ms
+13:51:10 [S3] ACT off grid +27.2 deg, pulse right 50 ms
+13:51:11 [S3] ACT off grid +26.1 deg, pulse right 50 ms
+13:51:12 [S3] ACT off grid +25.2 deg, pulse right 50 ms
+13:51:12 [S3] ACT off grid +24.6 deg, pulse right 50 ms
+13:51:13 [S3] ACT off grid +23.9 deg, pulse right 50 ms
+13:51:14 [S3] ACT off grid +23.4 deg, pulse right 50 ms
+13:51:14 [S3] ACT off grid +22.6 deg, pulse right 50 ms
+13:51:15 [S3] ACT off grid +21.3 deg, pulse right 50 ms
+13:51:16 [S3] ACT off grid +19.9 deg, pulse right 50 ms
+13:51:16 [S3] ACT off grid +18.7 deg, pulse right 50 ms
+13:51:17 [S3] ACT off grid +17.7 deg, pulse right 50 ms
+13:51:18 [S3] ACT off grid +16.9 deg, pulse right 50 ms
+13:51:19 [S3] ACT off grid +15.4 deg, pulse right 50 ms
+13:51:19 [S3] ACT off grid +14.1 deg, pulse right 50 ms
+13:51:20 [S3] ACT off grid +13.5 deg, pulse right 50 ms
+13:51:21 [S3] ACT off grid +12.3 deg, pulse right 50 ms
+13:51:21 [S3] ACT still off grid +11.2 deg after pulses
+13:51:22 [S3] CELL (1,4) facing (2,4): F=384(weak) L=218(wall) R=15(wall)
+13:51:27 [S3] go down from (1,4)
+13:51:27 [S3] ACT not square before forward, off grid +11.9 deg
+13:51:27 [S3] ACT off grid +11.9 deg, pulse right 50 ms
+13:51:28 [S3] ACT off grid +11.0 deg, pulse right 50 ms
+13:51:29 [S3] ACT off grid +9.4 deg, pulse right 50 ms
+13:51:29 [S3] ACT off grid +8.3 deg, pulse right 50 ms
+13:51:30 [S3] ACT off grid +7.1 deg, pulse right 50 ms
+13:51:31 [S3] ACT off grid +5.2 deg, pulse right 50 ms
+13:51:31 [S3] ACT off grid +3.6 deg, pulse right 50 ms
+13:51:32 [S3] ACT off grid +2.3 deg, pulse right 50 ms
+13:51:33 [S3] ACT straight, off grid +0.4 deg
+13:51:33 [S3] ACT moving forward into cell, up to 875 ms
+13:51:33 [S3] ACT straight at 126 ms (F=168 L=262 R=14) off grid +0.4
+13:51:35 [S3] ACT forward to correct, front 108 mm, moving forward 100 ms
+13:51:36 [S3] ACT forward to correct, front 110 mm, moving forward 100 ms
+13:51:36 [S3] ACT forward to correct, front 110 mm, moving forward 100 ms
+13:51:37 [S3] ACT forward to correct, front 107 mm, moving forward 100 ms
+13:51:37 [S3] ACT off grid -6.2 deg, pulse left 50 ms
+13:51:38 [S3] ACT off grid -4.1 deg, pulse left 50 ms
+13:51:38 [S3] ACT straight, off grid -2.9 deg
+13:51:39 [S3] ACT forward to correct, front 131 mm, moving forward 100 ms
+13:51:40 [S3] ACT forward to correct, front 127 mm, moving forward 100 ms
+13:51:40 [S3] ACT forward to correct, front 125 mm, moving forward 100 ms
+13:51:41 [S3] ACT forward to correct, front 126 mm, moving forward 100 ms
+13:51:41 [S3] ACT off grid -3.5 deg, pulse left 50 ms
+13:51:42 [S3] ACT straight, off grid -2.0 deg
+13:51:43 [S3] CELL (1,4) facing (2,4): F=134(wall) L=274(wall) R=12(wall)

@@ -1,42 +1,55 @@
-// autonomous.ino: maze mapping (DFS), shortest path (Dijkstra) and replay.
-// Second tab. Shared pins, tof[], imu, imuOk, RGB_LED_PIN, drive() and stopMotors() come from manual.ino.
-// runAutonomous() is called from manual.ino's loop() once per nav-board button press.
-// No telemetry and no Serial output in this file: telem() is a no-op.
-#define telem(...) ((void)0)
+#include <stdarg.h>
 
-// ---------- Autonomous speeds (renamed from SPEED/RIGHT_SPEED to avoid clashes) ----------
-const int AUTO_SPEED = 140;
-const int AUTO_RIGHT_SPEED = 165;
+const uint8_t TELEM_BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
-// ---------- Timing ----------
-const int CELL_MM = 310;            // 31 cm cell, for reference
-const int TILE_MS = 600;            // time to drive one cell
-const int CELL_STOP_MS = 5000;      // pause after each cell's readings
+void telem(const char *fmt, ...) {
+  char buf[200];
+  va_list args;
+  va_start(args, fmt);
+  int n = vsnprintf(buf, sizeof(buf), fmt, args);
+  va_end(args);
+
+  Serial.println(buf);                       // still prints on the S3's own USB port
+
+  if (n > 0) {
+    int len = n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1;
+    esp_now_send(TELEM_BCAST, (const uint8_t *)buf, len);
+  }
+}
+
+// Autonomous speeds
+const int AUTO_SPEED = 108;
+const int AUTO_RIGHT_SPEED = 140;
+
+// Timing
+const int CELL_MM = 310;
+const int TILE_MS = 875;            // time to drive one cell
+const int CELL_STOP_MS = 5000;
 const int LOOP_MS = 20;             // sensor check interval during a move
 const int START_DELAY_MS = 5000;    // LED red: time to place the car at the start cell
-const unsigned long REPOSITION_MS = 10000; // manual return to start
-const int SETTLE_READS = 3;         // fresh readings taken at each cell before sensing
+const unsigned long REPOSITION_MS = 20000; // at goal: time to return the car to start
+const int SETTLE_READS = 3;
+const int CRASH_PIVOT_MIN_MS = 10;  // smallest recovery pivot pulse
 
-// ---------- IMU turning ----------
-const int IMU_SIGN = 1;                      // set to -1 if a left turn reads negative
-const float TURN_TARGET_DEG = 51;          // gyro amount per 90-degree turn, before tilt correction
-const float TURN_TILT_GAIN = 1.0;            // how much of the measured off-grid error to correct in the turn
-const float TURN_MIN_DEG = 50.0;             // smallest turn allowed after tilt correction
-const float TURN_MAX_DEG = 60.0;             // largest turn allowed after tilt correction
-const unsigned long TURN_TIMEOUT_MS = 2000;  // safety stop if the gyro never reaches the target
-const int GYRO_CAL_MS = 2000;                // how long the car must sit still at startup
-const int GYRO_PRINT_MS = 250;               // how often the gyro readout would print during a turn
+// IMU turning
+const int IMU_SIGN = 1;
+const float TURN_TARGET_DEG = 54;
+const float TURN_TILT_GAIN = 0.8;
+const float TURN_MIN_DEG = 50.0;
+const float TURN_MAX_DEG = 60.0;
+const unsigned long TURN_TIMEOUT_MS = 2000;
+const int GYRO_CAL_MS = 2000;
+const int GYRO_PRINT_MS = 250;
 
-// ---------- Reorient after every turn ----------
-const float TURN_DRIFT_TOL_DEG = 1.5;        // heading error allowed after a turn, before forward
-const int TURN_REORIENT_TRIES = 3;           // straightening rounds after each turn
+const float TURN_DRIFT_TOL_DEG = 1.5;   // can be off by 1.5
+const int TURN_REORIENT_TRIES = 3;      // straightening rounds after each turn
 
 // ---------- Bias re-zero (done while the car is stopped at each cell) ----------
-const int REZERO_MS = 500;                   // how long to sample the still gyro
-const float REZERO_MAX_CHANGE = 0.5;         // ignore a new bias that differs by more than this (deg/s)
+const int REZERO_MS = 500;              // how long to sample the still gyro
+const float REZERO_MAX_CHANGE = 0.5;    // ignore a new bias that differs by more than this (deg/s)
 
 // ---------- Straightening (once stopped) ----------
-const float DRIFT_TOL_DEG = 1.5;    // heading error allowed after a forward drive
+const float DRIFT_TOL_DEG = 3.0;    // heading error allowed after a forward drive
 const int SETTLE_MS = 300;          // wait for the car to stop before checking
 const int PULSE_MS = 50;            // starting length of one correction pulse
 const int MIN_PULSE_MS = 20;        // shortest correction pulse allowed
@@ -49,30 +62,29 @@ const int PULSE_RIGHT_SPEED = 80;   // reduced speed for correction pulses, righ
 
 // ---------- Front spacing ----------
 const uint16_t FRONT_MIN_MM = 70;   // back up if the front wall reads closer than this (cell stops at ~75)
-const uint16_t FRONT_MAX_MM = 115;  // move forward if the front wall reads farther than this...
+const uint16_t FRONT_MAX_MM = 95;  // move forward if the front wall reads farther than this...
 const uint16_t FRONT_SEEN_MM = 220; // ...but only if a wall is seen within this distance
-const int BACK_SPEED = 100;         // reverse speed, left wheel
-const int BACK_RIGHT_SPEED = 130;   // reverse speed, right wheel (trim)
+const int BACK_SPEED = 100;         // reverse speed, left wheel (used by crash recovery)
+const int BACK_RIGHT_SPEED = 130;   // reverse speed, right wheel (used by crash recovery)
 const int BACK_STEP_MS = 100;       // length of one reverse pulse
 const int MAX_BACK_STEPS = 4;       // most reverse pulses per stop
 const int FORWARD_STEP_MS = 100;    // length of one forward pulse
 const int MAX_FORWARD_STEPS = 4;    // most forward pulses per stop
 
-// ---------- Crash recovery (checked only after a forward move has finished) ----------
-// ToF-only: the gyro is not used to steer or realign during recovery.
-const int RIGHT_CRASH_MM = 23;      // touching if right < this
-const int RIGHT_WIN_MIN_MM = 35;    // recover to this window
+// Thresholds right and left crash
+const int RIGHT_CRASH_MM = 23;
+const int RIGHT_WIN_MIN_MM = 35;
 const int RIGHT_WIN_MAX_MM = 60;
-const int LEFT_CRASH_MM = 60;       // touching if left < this
-const int LEFT_WIN_MIN_MM = 80;     // recover to this window
-const int LEFT_WIN_MAX_MM = 90;
-const int CRASH_PIVOT_MS = 50;      // one pivot pulse during recovery
-const int CRASH_MAX_PIVOTS = 20;    // safety cap on pivot pulses per recovery
-const int CRASH_FWD_PULSES = 2;     // forward pulses after a recovery
-const int CRASH_FWD_MS = 100;       // length of one recovery forward pulse
-const int CRASH_SETTLE_MS = 80;     // pause after each recovery move
+const int LEFT_CRASH_MM = 60;
+const int LEFT_WIN_MIN_MM = 90;
+const int LEFT_WIN_MAX_MM = 100;
+const int CRASH_PIVOT_MS = 50;
+const int CRASH_MAX_PIVOTS = 20;
+const int CRASH_FWD_PULSES = 2;
+const int CRASH_FWD_MS = 100;
+const int CRASH_SETTLE_MS = 80;
 
-// ---------- Centering between side walls ----------
+// Centering between side walls ----------
 // Measured with the car centered in a corridor (LEFT ~162, RIGHT ~71).
 const float CENTER_L_MM = 162.4;        // LEFT reading when centered
 const float CENTER_R_MM = 70.9;         // RIGHT reading when centered
@@ -81,45 +93,44 @@ const bool CENTER_FIX_ENABLED = false;  // false = only check; true = nudge side
 const float NUDGE_DEG = 8.0;            // gyro angle used to angle the car toward the side
 const int NUDGE_MS = 300;               // how long the car drives at that angle
 
-// ---------- Smoothing ----------
-const int SMOOTH_N = 5;                 // recent readings kept per sensor
-const float JUMP_MM = 40;               // readings farther than this from the median are ignored
+// Smoothing - avoid high readings
+const int SMOOTH_N = 5;
+const float JUMP_MM = 40;
 
-// ---------- ToF readings (the sensors themselves are in manual.ino) ----------
 uint16_t dist[3];                        // front, left, right in mm (raw, latest)
 uint8_t rstat[3];                        // 0 = valid, 2 = weak, 4 = none
 
-// ---------- IMU state (the ICM-20948 object is in manual.ino) ----------
+// IMU bias
 float biasX = 0;          // stationary gyro offsets, raw deg/s
 float biasY = 0;
 float biasZ = 0;
-float yawDeg = 0;         // corrected rotation during the current turn, degrees
-float rawYawDeg = 0;      // uncorrected rotation during the current turn, degrees
+float yawDeg = 0;
+float rawYawDeg = 0;
 unsigned long lastHeadingUs = 0;
 
-// Absolute heading within a run. Positive = left.
+// actual
 float yawAbs = 0;
-// The grid direction the car should be pointing at, as an unwrapped absolute angle.
+// should be at (90,180,270,360)
 float gridYaw = 0;
 
-// ---------- Wall thresholds (mm): at or below = wall ----------
+// Wall thresholds (mm)
 const uint16_t FRONT_WALL_MM = 250;
 const uint16_t LEFT_WALL_MM  = 300;
 const uint16_t RIGHT_WALL_MM = 250;
-// Front stop distance when the edge is already known to be open (only for close obstacles).
 const uint16_t KNOWN_OPEN_STOP_MM = 100;
 
-// ---------- Directions (absolute: 0 = down, 1 = west, 2 = up, 3 = east) ----------
+// Directions
 const int ABS_FORWARD = 0;
 const int ABS_RIGHT   = 1;
 const int ABS_BACK    = 2;
 const int ABS_LEFT    = 3;
 const char* absName[4] = {"down", "west", "up", "east"};
 
+// Position change
 const int DR[4] = { 1,  0, -1,  0};
 const int DC[4] = { 0, -1,  0,  1};
 
-// ---------- Start position ----------
+// Start position
 const int START_ROW = 0;                 // set to your start row
 const int START_COL = 0;                 // set to your start column
 const int START_FACING = ABS_FORWARD;    // direction the car points at power-on
@@ -131,8 +142,8 @@ bool openMap[ROWS][COLS][4];
 bool visited[ROWS][COLS];
 
 // Finish tile for the shortest path
-const int GOAL_ROW = 0;
-const int GOAL_COL = 2;
+const int GOAL_ROW = 4;
+const int GOAL_COL = 4;
 
 const int NODE_COUNT = ROWS * COLS;
 int shortestPath[NODE_COUNT];
@@ -146,8 +157,14 @@ int stackR[ROWS * COLS], stackC[ROWS * COLS];
 int stackTop = 0;
 
 bool halted = false;
+bool goalReached = false;                // set when exploration reaches the goal cell
 
 int lastLeftPwm = 0, lastRightPwm = 0;
+
+// Forward declarations
+void updateHeading();
+void printReadings(const char* tag);
+void timedDrive(int left, int right, int ms);
 
 // Describes one sensor: wall, open, weak, or none
 const char* sideState(uint16_t d, uint8_t st, uint16_t thr) {
@@ -156,7 +173,7 @@ const char* sideState(uint16_t d, uint8_t st, uint16_t thr) {
   return d <= thr ? "wall" : "open";
 }
 
-// ---------- Smoothing filter ----------
+// Smoothing filter
 struct Filter { uint16_t buf[SMOOTH_N]; int n = 0; int idx = 0; };
 Filter filt[3];
 
@@ -198,12 +215,7 @@ float smoothed(int i, bool& ok) {
   return count ? sum / count : median;
 }
 
-// Forward declarations
-void updateHeading();
-void printReadings(const char* tag);
-
-// ---------- Motion helpers (drive() and stopMotors() are in manual.ino) ----------
-// Stop smoothly: slow both wheels in steps, then a short brake.
+// Stop smoothly
 void rampToStop(bool wasDriving) {
   if (!wasDriving) {
     stopMotors();
@@ -223,14 +235,14 @@ void rampToStop(bool wasDriving) {
     }
   }
 
-  // Short brake: both inputs high on each side
+  // Short brake
   digitalWrite(AIN1, HIGH); digitalWrite(AIN2, HIGH);
   digitalWrite(BIN1, HIGH); digitalWrite(BIN2, HIGH);
   delay(15);
   stopMotors();
 }
 
-// ---------- IMU ----------
+// IMU
 void calibrateGyro() {
   float sumX = 0, sumY = 0, sumZ = 0;
   int count = 0;
@@ -263,7 +275,7 @@ void rezeroBias() {
     n++;
     delay(10);
   }
-  lastHeadingUs = micros();   // do not integrate the still period into the heading
+  lastHeadingUs = micros();
   if (n == 0) return;
   float newBias = sum / n;
   if (fabsf(newBias - biasZ) <= REZERO_MAX_CHANGE) {
@@ -271,12 +283,12 @@ void rezeroBias() {
   }
 }
 
-// How far the car is currently off its grid direction, + = rotated left
+// Current - Actual
 float offGrid() {
   return yawAbs - gridYaw;
 }
 
-// Adds the bias-corrected gyro rate over the time since the last call
+// Keep updating bias
 void updateHeading() {
   sensors_event_t accel, gyro, temp;
   imu.getEvent(&accel, &gyro, &temp);
@@ -286,7 +298,7 @@ void updateHeading() {
   lastHeadingUs = now;
 }
 
-// Keeps integrating the gyro while the car sits still
+// Stop fully before updating heading
 void settleHeading() {
   unsigned long t0 = millis();
   while (millis() - t0 < SETTLE_MS) {
@@ -380,10 +392,25 @@ void turn90(bool toLeft, float targetDeg) {
   telem("ACT turned %s, gyro %.1f deg", toLeft ? "left" : "right", fabsf(yawDeg));
 }
 
-// Turns 90 degrees, then squares the car to the new grid direction.
+// Round an angle to the nearest grid direction (multiple of 90 degrees)
+float nearestGrid(float deg) {
+  return round(deg / 90.0) * 90.0;
+}
+
+void turnTo(int target) {
+  int diff = (target - facing + 4) % 4;
+  if (diff == 0) return;
+  if (diff == 1)      { telem("ACT turn right, now facing %s", absName[target]); pivot(false); }
+  else if (diff == 3) { telem("ACT turn left, now facing %s", absName[target]);  pivot(true); }
+  else                { telem("ACT turn around, now facing %s", absName[target]); pivot(false); pivot(false); }
+  facing = target;
+  printReadings("TURN");
+}
+
+// Turns 90 degrees then centers. The new grid direction is the previous one plus or minus 90.
 void pivot(bool toLeft) {
   settleHeading();
-  float tilt = offGrid();                       // + = off grid to the left
+  float tilt = offGrid();
   float target = toLeft ? TURN_TARGET_DEG - TURN_TILT_GAIN * tilt
                         : TURN_TARGET_DEG + TURN_TILT_GAIN * tilt;
   if (target < TURN_MIN_DEG) target = TURN_MIN_DEG;
@@ -403,18 +430,6 @@ void pivot(bool toLeft) {
   telem("ACT reoriented, off grid %+.1f deg", offGrid());
 }
 
-// Turns to the target direction, then reads the sensors from there.
-void turnTo(int target) {
-  int diff = (target - facing + 4) % 4;
-  if (diff == 0) return;
-  if (diff == 1)      { telem("ACT turn right, now facing %s", absName[target]); pivot(false); }
-  else if (diff == 3) { telem("ACT turn left, now facing %s", absName[target]);  pivot(true); }
-  else                { telem("ACT turn around, now facing %s", absName[target]); pivot(false); pivot(false); }
-  facing = target;
-  printReadings("TURN");
-}
-
-// ---------- Sensors ----------
 // Read one ToF and save its range status. Use 8190 to represent no range.
 uint16_t readSensor(int i) {
   VL53L0X_RangingMeasurementData_t m;
@@ -449,7 +464,7 @@ void printReadings(const char* tag) {
         dist[2], sideState(dist[2], rstat[2], RIGHT_WALL_MM));
 }
 
-// ---------- Centering between side walls ----------
+// Centering between side walls
 float centerError(bool& valid) {
   bool okL, okR;
   float l = smoothed(1, okL);
@@ -460,10 +475,7 @@ float centerError(bool& valid) {
 
 void nudgeSideways(bool toLeft) {
   turn90(toLeft, NUDGE_DEG);
-  float err = offGrid();                          // + = drifting left
-  int corr = (int)(err * 4.0);                    // gain: raise if slow to correct, lower if it wobbles
-  int rightPwm = constrain(AUTO_RIGHT_SPEED + corr, 0, 255);
-  drive(AUTO_SPEED, rightPwm);
+  drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
   unsigned long t0 = millis();
   while (millis() - t0 < NUDGE_MS) {
     updateHeading();
@@ -495,7 +507,7 @@ void checkCentering() {
   }
 }
 
-// ---------- Front spacing ----------
+// Back up a little if the front wall is too close (uses the gyro, gentle speed)
 void backOffIfTooClose() {
   for (int step = 0; step < MAX_BACK_STEPS; step++) {
     settleReadings();
@@ -503,16 +515,11 @@ void backOffIfTooClose() {
     float f = smoothed(0, ok);
     if (!ok || f >= FRONT_MIN_MM) return;
     telem("ACT back to correct, front %.0f mm, moving back %d ms", f, BACK_STEP_MS);
-    drive(-BACK_SPEED, -BACK_RIGHT_SPEED);
-    unsigned long t0 = millis();
-    while (millis() - t0 < BACK_STEP_MS) {
-      updateHeading();
-      delay(5);
-    }
-    stopMotors();
+    timedDrive(-PULSE_SPEED, -PULSE_RIGHT_SPEED, BACK_STEP_MS);
   }
 }
 
+// Move forward a little if the front wall is too far (uses the gyro, gentle speed)
 void forwardToWall() {
   for (int step = 0; step < MAX_FORWARD_STEPS; step++) {
     settleReadings();
@@ -520,17 +527,11 @@ void forwardToWall() {
     float f = smoothed(0, ok);
     if (!ok || f <= FRONT_MAX_MM || f > FRONT_SEEN_MM) return;
     telem("ACT forward to correct, front %.0f mm, moving forward %d ms", f, FORWARD_STEP_MS);
-    drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
-    unsigned long t0 = millis();
-    while (millis() - t0 < FORWARD_STEP_MS) {
-      updateHeading();
-      delay(5);
-    }
-    stopMotors();
+    timedDrive(PULSE_SPEED, PULSE_RIGHT_SPEED, FORWARD_STEP_MS);
   }
 }
 
-// ---------- Mapping ----------
+// Mapping
 bool inBounds(int row, int col) {
   return row >= 0 && row < ROWS && col >= 0 && col < COLS;
 }
@@ -577,7 +578,7 @@ void recordSide(int sensor, int dir, uint16_t threshold) {
   }
 }
 
-// ---------- Driving ----------
+// Driving
 bool driveTile(bool knownOpen) {
   unsigned long start = millis();
   unsigned long lastLog = start;
@@ -626,7 +627,7 @@ bool driveTile(bool knownOpen) {
   return true;
 }
 
-// ---------- Crash recovery ----------
+// Crash recovery
 int readSideMedian(int sensorIdx) {
   uint16_t v[3];
   for (int k = 0; k < 3; k++) {
@@ -659,34 +660,69 @@ void crashSettle() {
   }
 }
 
-bool recoverSide(int sensorIdx, bool pivotAwayLeft, int crashMm,
-                 int winMin, int winMax, const char* name) {
+int recoverSide(int sensorIdx, bool pivotAwayLeft, int crashMm,
+                int winMin, int winMax, const char* name) {
   int r = readSideMedian(sensorIdx);
-  if (r < 0 || r >= crashMm) return false;
+  if (r < 0 || r >= crashMm) return 0;
 
   telem("CRASH %s %d mm, backing up", name, r);
   timedDrive(-BACK_SPEED, -BACK_RIGHT_SPEED, BACK_STEP_MS);
   crashSettle();
 
+  int pulseMs = CRASH_PIVOT_MS;
+  int lastDir = 0;
+
   for (int p = 0; p < CRASH_MAX_PIVOTS; p++) {
     r = readSideMedian(sensorIdx);
     if (r < 0) {
       telem("CRASH %s sensor lost, stopping recovery", name);
-      break;
+      return 2;
     }
     if (r >= winMin && r <= winMax) {
       telem("CRASH %s recovered, %d mm", name, r);
-      break;
+      return 1;
     }
+
     bool tooClose = r < winMin;
     bool turnLeft = tooClose ? pivotAwayLeft : !pivotAwayLeft;
-    telem("CRASH %s pivot %s, %d mm", name, turnLeft ? "left" : "right", r);
-    if (turnLeft) timedDrive(-PULSE_SPEED, PULSE_RIGHT_SPEED, CRASH_PIVOT_MS);
-    else          timedDrive(PULSE_SPEED, -PULSE_RIGHT_SPEED, CRASH_PIVOT_MS);
+    int dir = turnLeft ? 1 : -1;
+
+    // Direction flipped: we overshot the window, so use a smaller pulse
+    if (lastDir != 0 && dir != lastDir) {
+      pulseMs = max(CRASH_PIVOT_MIN_MS, pulseMs / 2);
+    }
+    lastDir = dir;
+
+    telem("CRASH %s pivot %s, %d mm, %d ms",
+          name, turnLeft ? "left" : "right", r, pulseMs);
+    if (turnLeft) timedDrive(-PULSE_SPEED, PULSE_RIGHT_SPEED, pulseMs);
+    else          timedDrive(PULSE_SPEED, -PULSE_RIGHT_SPEED, pulseMs);
     crashSettle();
   }
 
-  telem("CRASH %s forward %d pulses", name, CRASH_FWD_PULSES);
+  // The last pivot may have reached the window
+  r = readSideMedian(sensorIdx);
+  if (r >= winMin && r <= winMax) {
+    telem("CRASH %s recovered, %d mm", name, r);
+    return 1;
+  }
+  telem("CRASH %s not recovered", name);
+  return 2;
+}
+
+// Returns true if a crash happened (whether or not it was recovered)
+bool crashRecover() {
+  int right = recoverSide(2, true,  RIGHT_CRASH_MM, RIGHT_WIN_MIN_MM, RIGHT_WIN_MAX_MM, "RIGHT");
+  int left  = recoverSide(1, false, LEFT_CRASH_MM,  LEFT_WIN_MIN_MM,  LEFT_WIN_MAX_MM,  "LEFT");
+
+  if (right == 0 && left == 0) return false;          // no crash
+
+  if (right == 2 || left == 2) {
+    telem("CRASH not recovered, no forward pulses");  // do not drive into the wall
+    return true;
+  }
+
+  telem("CRASH recovered, forward %d pulses", CRASH_FWD_PULSES);
   for (int i = 0; i < CRASH_FWD_PULSES; i++) {
     timedDrive(AUTO_SPEED, AUTO_RIGHT_SPEED, CRASH_FWD_MS);
     crashSettle();
@@ -694,13 +730,7 @@ bool recoverSide(int sensorIdx, bool pivotAwayLeft, int crashMm,
   return true;
 }
 
-bool crashRecover() {
-  bool right = recoverSide(2, true,  RIGHT_CRASH_MM, RIGHT_WIN_MIN_MM, RIGHT_WIN_MAX_MM, "RIGHT");
-  bool left  = recoverSide(1, false, LEFT_CRASH_MM,  LEFT_WIN_MIN_MM,  LEFT_WIN_MAX_MM,  "LEFT");
-  return right || left;
-}
-
-// ---------- Cell moves ----------
+// Cell moves
 void ensureSquare() {
   settleHeading();
   if (fabsf(offGrid()) > TURN_DRIFT_TOL_DEG) {
@@ -744,6 +774,7 @@ bool moveCell() {
 void sense() {
   backOffIfTooClose();
   forwardToWall();
+  straightenCar(gridYaw, DRIFT_TOL_DEG);   // correct any drift from the nudges above
   settleReadings();
   recordSide(0, facing, FRONT_WALL_MM);
   recordSide(1, (facing + 3) % 4, LEFT_WALL_MM);
@@ -765,13 +796,13 @@ void pushCell(int r, int c) {
   stackTop++;
 }
 
-// ---------- Exploration (DFS with a stack) ----------
+// Exploration (DFS with a stack). Stops early when the goal cell is reached.
 void exploreMaze() {
   visited[robotRow][robotCol] = true;
   sense();
   pushCell(robotRow, robotCol);
 
-  while (stackTop > 0 && !halted) {
+  while (stackTop > 0 && !halted && !goalReached) {
     int r = stackR[stackTop - 1];
     int c = stackC[stackTop - 1];
 
@@ -794,6 +825,12 @@ void exploreMaze() {
       }
       visited[robotRow][robotCol] = true;
       sense();
+
+      if (robotRow == GOAL_ROW && robotCol == GOAL_COL) {
+        goalReached = true;
+        telem("GOAL (%d,%d) reached, exploration stopped", robotRow, robotCol);
+        break;
+      }
       pushCell(robotRow, robotCol);
     } else {
       stackTop--;
@@ -816,7 +853,12 @@ void exploreMaze() {
   }
 
   stopMotors();
-  telem(halted ? "EXPLORE STOPPED EARLY" : "EXPLORE COMPLETE");
+  if (goalReached) {
+    rgbLedWrite(RGB_LED_PIN, 0, 255, 0);       // green: at goal, return to start now
+    telem("EXPLORE DONE at goal");
+  } else {
+    telem(halted ? "EXPLORE STOPPED EARLY" : "EXPLORE COMPLETE");
+  }
 }
 
 char mapSymbol(int r, int c, int d) {
@@ -840,7 +882,7 @@ void printMap() {
   }
 }
 
-// ---------- Dijkstra: shortest path on the explored maze ----------
+// Dijkstra: shortest path on the explored maze
 int cellId(int r, int c) { return r * COLS + c; }
 
 bool usableEdge(int r, int c, int d) {
@@ -926,13 +968,13 @@ bool findShortestPath(int goalRow, int goalCol) {
   return true;
 }
 
-// ---------- Manual return to start ----------
+// ---------- Return to start (car is at goal; 20 s to move it to start) ----------
 void waitForReposition() {
   stopMotors();
-  digitalWrite(STBY, LOW);
-  rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
-  telem("REPOSITION: place robot at (%d,%d), facing %s. Release before green.",
-        START_ROW, START_COL, absName[START_FACING]);
+  digitalWrite(STBY, LOW);                    // motors off so the car can be moved by hand
+  rgbLedWrite(RGB_LED_PIN, 0, 255, 0);        // green while waiting
+  telem("REPOSITION: place robot at (%d,%d), facing %s, within %lu s",
+        START_ROW, START_COL, absName[START_FACING], REPOSITION_MS / 1000);
 
   unsigned long start = millis();
   while (millis() - start < REPOSITION_MS) {
@@ -952,7 +994,7 @@ void waitForReposition() {
   lastHeadingUs = micros();
   stopMotors();
   digitalWrite(STBY, HIGH);
-  rgbLedWrite(RGB_LED_PIN, 0, 255, 0);
+  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);          // LED off: shortest path starts now
 }
 
 // ---------- Replay the shortest path ----------
@@ -1012,6 +1054,7 @@ void resetMaze() {
   pathLength = 0;
   stackTop = 0;
   halted = false;
+  goalReached = false;
   shortestRun = false;
   robotRow = START_ROW;
   robotCol = START_COL;
