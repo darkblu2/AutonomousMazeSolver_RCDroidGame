@@ -1,6 +1,7 @@
 // RECEIVER: ESP32-S3 motor board (TB6612FNG) + 3x VL53L0X + APDS-9960 color + RC522 RFID + ESP-NOW from nav board
 #include <WiFi.h>
 #include <esp_now.h>
+#include <esp_wifi.h>
 #include <Wire.h>
 #include <SPI.h>
 #include <string.h>
@@ -32,12 +33,23 @@ Adafruit_VL53L0X tof[NUM_TOF];
 MFRC522 mfrc522(SS_PIN, RST_PIN);
 bool rfidOk = false;
 
-// Nav board (sender) MAC
-uint8_t senderMAC[] = {0x94, 0xA9, 0x90, 0xDB, 0xC5, 0x80};
+// Wi-Fi / ESP-NOW settings (slide 35 style)
+// The motor board is a station (it joins the nav board's channel, no access point).
+#define ESPNOW_WIFI_MODE WIFI_STA
+#define ESPNOW_WIFI_IF   WIFI_IF_STA
+#define ESPNOW_WIFI_CHANNEL 1
+
+// Nav board (sender) MAC (raw bytes used by esp_now_send and esp_now_add_peer)
+uint8_t senderMAC[6] = {0x94, 0xA9, 0x90, 0xDB, 0xC5, 0x80};
 
 // Settings
-const int SPEED = 120;
-const int RIGHT_SPEED = 130;
+const int SPEED = 130;
+const int RIGHT_SPEED = 160;
+// Turn settings (lower TURN_SPEED = smaller turn per tap)
+const int TURN_SPEED = 100;        // left wheel speed while turning
+const int TURN_RIGHT_SPEED = 115;  // right wheel speed while turning (trim so the turn is even)
+
+
 const int BOOST_SPEED = 180;               // blue tile: autonomous speed
 const unsigned long TIMEOUT_MS = 300;      // stop if no command for this long
 const unsigned long DIST_READ_MS = 50;
@@ -153,8 +165,8 @@ void applyCommand(uint8_t cmd) {
   switch (cmd) {
     case CMD_FWD:   drive( spd,  rspd); break;
     case CMD_BACK:  drive(-spd, -rspd); break;
-    case CMD_LEFT:  drive(-spd,  spd);  break;
-    case CMD_RIGHT: drive( spd, -spd);  break;
+    case CMD_LEFT:  drive(-TURN_SPEED, TURN_RIGHT_SPEED); break;
+    case CMD_RIGHT: drive( TURN_SPEED, -TURN_RIGHT_SPEED); break;
     default:        drive(0, 0);        break;
   }
 }
@@ -605,11 +617,17 @@ void setup() {
   }
   apds.setAmbientLightGain(AGAIN_16X);
 
-  WiFi.mode(WIFI_STA);
+  // Same Wi-Fi order as the slides (slide 35 macros)
+  WiFi.mode(ESPNOW_WIFI_MODE);
+  WiFi.setChannel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
   WiFi.STA.begin();
-  delay(200);
+  while (!WiFi.STA.started()) {
+    delay(100);
+  }
   Serial.print("Receiver MAC: ");
   Serial.println(WiFi.macAddress());
+  Serial.print("ESP-NOW channel: ");
+  Serial.println(ESPNOW_WIFI_CHANNEL);
 
   if (esp_now_init() != ESP_OK) {
     Serial.println("ESP-NOW init failed");
@@ -619,8 +637,9 @@ void setup() {
 
   esp_now_peer_info_t sp = {};
   memcpy(sp.peer_addr, senderMAC, 6);
-  sp.channel = 0;
+  sp.channel = ESPNOW_WIFI_CHANNEL;
   sp.encrypt = false;
+  sp.ifidx = ESPNOW_WIFI_IF;
   if (esp_now_add_peer(&sp) != ESP_OK) {
     Serial.println("Failed to add sender peer. Check senderMAC.");
   }
