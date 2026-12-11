@@ -3,7 +3,7 @@ This is our final project for ECE4180 Embedded Systems Design.
 
 ### Project Description
 
-Our project is a Star-Wars themed Maze game for people to play. A player plays as a RC Mouse Droid that attempts to escape the ship (get to the exit) while collecting Gems (detected by RFID tags), encountering different terrain (e.g. Icy floors/Burning floors) which would cause them to speed up (skid for a period of time/distance) or down, bumping into walls will incur a penalty to their score. 
+Our project is a Star-Wars themed Maze game for people to play. A player plays as a RC Mouse Droid that attempts to escape the ship (get to the exit) while collecting Gems (detected by RFID tags), encountering different terrain (e.g. Icy floors/Burning floors), represented by Red or Blue detected by an RGB sensor, which would cause them to speed up (skid for a period of 2s) or stop, bumping into walls will incur a penalty to their score. 
 
 The user can play this game via a Nav switch or the website, where they can send commands with direction and time e.g. `F2` to move forward for 2 seconds. They can also see stats of the game play and ending scores. Additionally, an LCD screen will display a win, loss, exit code and scores of the player and a Speaker will play sounds based on a win or a loss. The volume of the Speaker can be turned up or down by a Potentiometer. 
 
