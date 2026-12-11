@@ -1,1101 +1,798 @@
+// RECEIVER: ESP32-S3 motor board (TB6612FNG) + 3x VL53L0X + APDS-9960 color + RC522 RFID + ICM-20948 + ESP-NOW from nav board
+// Main tab. Manual mode runs in loop(). A start packet from the nav board runs the autonomous maze
+// (autonomous.ino, same folder) once, then manual control resumes.
+#include <WiFi.h>
+#include <esp_now.h>
+#include <esp_wifi.h>
+#include <Wire.h>
+#include <SPI.h>
+#include <string.h>
 #include <stdarg.h>
+#include <stdio.h>
+#include <math.h>
+#include <queue>
+#include <vector>
+#include <functional>
+#include <utility>
+#include <Adafruit_VL53L0X.h>
+#include <Adafruit_ICM20948.h>
+#include <SparkFun_APDS9960.h>
+#include <MFRC522.h>
+#include <Preferences.h>
 
-const uint8_t TELEM_BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
+// Motor pins
+const int AIN1 = 4, AIN2 = 5, PWMA = 6;    // left motor
+const int BIN1 = 15, BIN2 = 16, PWMB = 17; // right motor
+const int STBY = 7;
 
-void telem(const char *fmt, ...) {
-  char buf[200];
-  va_list args;
-  va_start(args, fmt);
-  int n = vsnprintf(buf, sizeof(buf), fmt, args);
-  va_end(args);
+// I2C pins
+const int SDA_PIN = 8, SCL_PIN = 9;
 
-  Serial.println(buf);                       // still prints on the S3's own USB port
+// RGB status LED (onboard, ESP32-S3 DevKitC-1), used by the autonomous run
+const int RGB_LED_PIN = 38;
 
-  if (n > 0) {
-    int len = n < (int)sizeof(buf) ? n : (int)sizeof(buf) - 1;
-    esp_now_send(TELEM_BCAST, (const uint8_t *)buf, len);
+// VL53L0X XSHUT pins and addresses
+const int NUM_TOF = 3;
+const int XSHUT_PINS[NUM_TOF] = {41, 42, 40};        // front, left, right
+const uint8_t TOF_ADDR[NUM_TOF] = {0x30, 0x31, 0x32};
+const int SENSOR_FRONT = 0, SENSOR_LEFT = 1, SENSOR_RIGHT = 2;
+Adafruit_VL53L0X tof[NUM_TOF];                        // shared by manual and autonomous modes
+
+// IMU (ICM-20948 at 0x68), shared by the autonomous run
+Adafruit_ICM20948 imu;
+bool imuOk = false;
+
+// RC522 RFID pins
+#define RST_PIN   14
+#define SS_PIN    10
+#define SCK_PIN   12
+#define MOSI_PIN  11
+#define MISO_PIN  13
+MFRC522 mfrc522(SS_PIN, RST_PIN);
+bool rfidOk = false;
+
+// Wi-Fi / ESP-NOW settings (slide 35 style)
+#define ESPNOW_WIFI_MODE WIFI_STA
+#define ESPNOW_WIFI_IF   WIFI_IF_STA
+#define ESPNOW_WIFI_CHANNEL 1
+
+// Nav board (sender) MAC, raw bytes used by esp_now_send and esp_now_add_peer
+const uint8_t senderMAC[6] = {0x94, 0xA9, 0x90, 0xDB, 0xC5, 0x80};
+
+// ---------- Game packets (one ESP-NOW packet each: [tag][payload]) ----------
+const uint8_t CMD_TAG = 0x01;                // nav -> motor: 1 byte command
+const uint8_t CODE_OK_TAG = 0xD0;            // nav -> motor: code correct, 2 bytes seconds
+const uint8_t AUTO_START_TAG = 0xF0;         // nav -> motor: start the autonomous run (1 byte, no payload)
+const uint8_t RESET_GAME_TAG = 0xF1;         // nav -> motor: reset game (1 byte, no payload)
+const uint8_t DIST_PACKET_TAG = 0xA0;        // motor -> nav: front distance, 2 bytes
+const uint8_t COLOR_PACKET_TAG = 0xC0;       // motor -> nav: color code, 1 byte
+const uint8_t SCORE_PACKET_TAG = 0xB0;       // motor -> nav: score and high score, 4 payload bytes
+const uint8_t STATS_PACKET_TAG = 0xB1;       // motor -> nav: bumps, gems, exit state, 4 bytes
+const uint8_t SIDE_PACKET_TAG = 0xE0;        // motor -> nav: left/right distances and flags, 5 bytes
+const uint8_t GEM_PACKET_TAG = 0xB2;         // motor -> nav: gem index and total, 2 bytes
+
+// Settings
+const int SPEED = 130;
+const int RIGHT_SPEED = 160;
+// Turn settings (lower TURN_SPEED = smaller turn per tap)
+const int TURN_SPEED = 100;        // left wheel speed while turning
+const int TURN_RIGHT_SPEED = 115;  // right wheel speed while turning (trim so the turn is even)
+
+const int BOOST_SPEED = 180;               // blue tile: autonomous speed
+const unsigned long TIMEOUT_MS = 300;      // stop if no command for this long
+const unsigned long DIST_READ_MS = 50;
+const unsigned long COLOR_CHECK_MS = 100;  // floor color check for terrain
+const unsigned long PRINT_MS = 1000;       // status line once per second
+const unsigned long RFID_STATUS_MS = 2000; // "waiting for card" line every 2 seconds
+
+// Terrain timing (milliseconds)
+const unsigned long RED_STOP_MS = 5000;    // red tile: stop 5 seconds
+const unsigned long BLUE_BOOST_MS = 1000;  // blue tile: fast for 1 second
+
+// Limits (mm). A blocked side clears only after the distance grows past its resume value.
+const uint16_t FRONT_STOP_MM = 40;
+const uint16_t FRONT_RESUME_MM = 55;
+const uint16_t LEFT_STOP_MM = 65;
+const uint16_t LEFT_RESUME_MM = 75;
+const uint16_t RIGHT_STOP_MM = 20;
+const uint16_t RIGHT_RESUME_MM = 30;
+
+// Game scoring
+const int16_t GEM_POINTS = 100;            // each unique gem card, before the exit
+const int16_t EXIT_POINTS = 500;           // all gems first, then exit, then correct code
+const int16_t BUMP_PENALTY = -20;          // each time a side goes from clear to blocked
+const unsigned long SCORE_SEND_MS = 300;   // resend score and stats this often even if unchanged
+
+// UID of the exit card (D6 B6 16 3E)
+const uint8_t EXIT_UID_SIZE = 4;
+const uint8_t EXIT_UID[10] = {0xD6, 0xB6, 0x16, 0x3E, 0, 0, 0, 0, 0, 0};
+
+// Gems and exit
+const uint8_t GEM_COUNT = 4;
+const uint8_t GEM_UID_SIZE = 4;
+const uint8_t GEM_UIDS[GEM_COUNT][4] = {
+  {0x50, 0x30, 0x16, 0x3E},
+  {0x07, 0x5A, 0x16, 0x3E},
+  {0xFE, 0x96, 0x16, 0x3E},
+  {0xF6, 0xCF, 0x16, 0x3E},
+};
+bool gemCollected[GEM_COUNT] = {false, false, false, false};
+bool exitReached = false;                  // exit card has been read
+bool exitEligible = false;                 // all gems were collected before the exit card
+bool exitAwarded = false;                  // +500 given
+volatile bool codeReceived = false;        // correct code arrived from the nav board
+volatile uint16_t timeTaken = 0;           // elapsed seconds sent with the correct code
+volatile bool autoRequested = false;       // nav button pressed: run the autonomous maze in loop()
+int16_t score = 0;
+Preferences prefs;                        // persistent flash storage
+int16_t highScore = 0;                     // highest completed game score
+volatile bool resetRequested = false;      // reset requested by nav board
+uint16_t bumpCount = 0;                    // number of wall hits this game
+int16_t lastScoreSent = 0;
+unsigned long lastScoreSend = 0;
+
+enum Cmd : uint8_t { CMD_STOP, CMD_FWD, CMD_BACK, CMD_LEFT, CMD_RIGHT };
+
+// Terrain (floor color)
+enum Terrain : uint8_t { TERRAIN_NONE, TERRAIN_RED, TERRAIN_BLUE };
+Terrain currentTerrain = TERRAIN_NONE;
+bool terrainStop = false;                  // true while stopped on red
+bool boostActive = false;                  // true while autonomously fast on blue
+unsigned long terrainStopStart = 0;
+unsigned long boostStart = 0;
+unsigned long lastColorCheck = 0;
+
+SparkFun_APDS9960 apds = SparkFun_APDS9960();
+
+volatile uint8_t currentCmd = CMD_STOP;
+volatile unsigned long lastRx = 0;
+uint16_t sensDist[NUM_TOF] = {8190, 8190, 8190};
+bool frontBlocked = false;
+bool leftBlocked = false;
+bool rightBlocked = false;
+unsigned long lastDistRead = 0;
+unsigned long lastPrint = 0;
+unsigned long lastRfidStatus = 0;
+
+float rW = 1, gW = 1, bW = 1;   // white reference
+
+void setMotor(int in1, int in2, int pwmPin, int speed) {
+  if (speed > 0) {
+    digitalWrite(in1, HIGH);
+    digitalWrite(in2, LOW);
+  } else if (speed < 0) {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, HIGH);
+  } else {
+    digitalWrite(in1, LOW);
+    digitalWrite(in2, LOW);
+  }
+  ledcWrite(pwmPin, abs(speed));
+}
+
+void drive(int left, int right) {
+  setMotor(AIN1, AIN2, PWMA, left);
+  setMotor(BIN1, BIN2, PWMB, right);
+}
+
+void stopMotors() {
+  drive(0, 0);
+}
+
+void applyCommand(uint8_t cmd) {
+  if (terrainStop) cmd = CMD_STOP;           // red tile: hold still, no operator input
+  else if (boostActive) cmd = CMD_FWD;       // blue tile: autonomous forward
+
+  if (cmd == CMD_FWD && frontBlocked) cmd = CMD_STOP;
+  if (cmd == CMD_LEFT && leftBlocked) cmd = CMD_STOP;
+  if (cmd == CMD_RIGHT && rightBlocked) cmd = CMD_STOP;
+
+  int spd = boostActive ? BOOST_SPEED : SPEED;
+  int rspd = boostActive ? BOOST_SPEED : RIGHT_SPEED;
+
+  switch (cmd) {
+    case CMD_FWD:   drive( spd,  rspd); break;
+    case CMD_BACK:  drive(-spd, -rspd); break;
+    case CMD_LEFT:  drive(-TURN_SPEED, TURN_RIGHT_SPEED); break;
+    case CMD_RIGHT: drive( TURN_SPEED, -TURN_RIGHT_SPEED); break;
+    default:        drive(0, 0);        break;
   }
 }
 
-// Autonomous speeds
-const int AUTO_SPEED = 125;
-const int AUTO_RIGHT_SPEED = 150;
-
-// Timing
-const int CELL_MM = 310;
-const int TILE_MS = 900;            // time to drive one cell
-const int CELL_STOP_MS = 5000;
-const int LOOP_MS = 20;             // sensor check interval during a move
-const int START_DELAY_MS = 5000;    // LED red: time to place the car at the start cell
-const unsigned long REPOSITION_MS = 20000; // at goal: time to return the car to start
-const int SETTLE_READS = 3;
-const int CRASH_PIVOT_MIN_MS = 10;  // smallest recovery pivot pulse
-
-// IMU turning
-const int IMU_SIGN = 1;
-const float TURN_TARGET_DEG = 55;
-const float TURN_TILT_GAIN = 0.8;
-const float TURN_MIN_DEG = 50.0;
-const float TURN_MAX_DEG = 60.0;
-const unsigned long TURN_TIMEOUT_MS = 2000;
-const int GYRO_CAL_MS = 2000;
-const int GYRO_PRINT_MS = 250;
-
-const float TURN_DRIFT_TOL_DEG = 1.5;   // can be off by 1.5
-const int TURN_REORIENT_TRIES = 3;      // straightening rounds after each turn
-
-// ---------- Bias re-zero (done while the car is stopped at each cell) ----------
-const int REZERO_MS = 500;              // how long to sample the still gyro
-const float REZERO_MAX_CHANGE = 0.5;    // ignore a new bias that differs by more than this (deg/s)
-
-// ---------- Straightening (once stopped) ----------
-const float DRIFT_TOL_DEG = 3.0;    // heading error allowed after a forward drive
-const int SETTLE_MS = 300;          // wait for the car to stop before checking
-const int PULSE_MS = 50;            // starting length of one correction pulse
-const int MIN_PULSE_MS = 20;        // shortest correction pulse allowed
-const int MAX_PULSE_MS = 120;       // longest correction pulse allowed
-const int PULSE_STEP_MS = 10;       // how much a too-weak pulse is lengthened
-const float MIN_GAIN_DEG = 0.5;     // a pulse that moves the car less than this is too weak
-const int MAX_PULSES = 25;          // safety cap on correction pulses per stop
-const int PULSE_SPEED = 70;         // reduced speed for correction pulses, left wheel
-const int PULSE_RIGHT_SPEED = 80;   // reduced speed for correction pulses, right wheel (trim)
-
-// ---------- Front spacing ----------
-const uint16_t FRONT_MIN_MM = 70;   // back up if the front wall reads closer than this (cell stops at ~75)
-const uint16_t FRONT_MAX_MM = 95;  // move forward if the front wall reads farther than this...
-const uint16_t FRONT_SEEN_MM = 220; // ...but only if a wall is seen within this distance
-const int BACK_SPEED = 100;         // reverse speed, left wheel (used by crash recovery)
-const int BACK_RIGHT_SPEED = 130;   // reverse speed, right wheel (used by crash recovery)
-const int BACK_STEP_MS = 100;       // length of one reverse pulse
-const int MAX_BACK_STEPS = 4;       // most reverse pulses per stop
-const int FORWARD_STEP_MS = 100;    // length of one forward pulse
-const int MAX_FORWARD_STEPS = 4;    // most forward pulses per stop
-
-// Thresholds right and left crash
-const int RIGHT_CRASH_MM = 23;
-const int RIGHT_WIN_MIN_MM = 35;
-const int RIGHT_WIN_MAX_MM = 60;
-const int LEFT_CRASH_MM = 60;
-const int LEFT_WIN_MIN_MM = 90;
-const int LEFT_WIN_MAX_MM = 100;
-const int CRASH_PIVOT_MS = 50;
-const int CRASH_MAX_PIVOTS = 20;
-const int CRASH_FWD_PULSES = 2;
-const int CRASH_FWD_MS = 100;
-const int CRASH_SETTLE_MS = 80;
-
-// Centering between side walls ----------
-// Measured with the car centered in a corridor (LEFT ~162, RIGHT ~71).
-const float CENTER_L_MM = 162.4;        // LEFT reading when centered
-const float CENTER_R_MM = 70.9;         // RIGHT reading when centered
-const float CENTER_TOL_MM = 10.0;       // allowed error in (LEFT - RIGHT) before flagging
-const bool CENTER_FIX_ENABLED = false;  // false = only check; true = nudge sideways when off center
-const float NUDGE_DEG = 8.0;            // gyro angle used to angle the car toward the side
-const int NUDGE_MS = 300;               // how long the car drives at that angle
-
-// Smoothing - avoid high readings
-const int SMOOTH_N = 5;
-const float JUMP_MM = 40;
-
-uint16_t dist[3];                        // front, left, right in mm (raw, latest)
-uint8_t rstat[3];                        // 0 = valid, 2 = weak, 4 = none
-
-// IMU bias
-float biasX = 0;          // stationary gyro offsets, raw deg/s
-float biasY = 0;
-float biasZ = 0;
-float yawDeg = 0;
-float rawYawDeg = 0;
-unsigned long lastHeadingUs = 0;
-
-// actual
-float yawAbs = 0;
-// should be at (90,180,270,360)
-float gridYaw = 0;
-
-// Wall thresholds (mm)
-const uint16_t FRONT_WALL_MM = 250;
-const uint16_t LEFT_WALL_MM  = 300;
-const uint16_t RIGHT_WALL_MM = 250;
-const uint16_t KNOWN_OPEN_STOP_MM = 100;
-
-// Directions
-const int ABS_FORWARD = 0;
-const int ABS_RIGHT   = 1;
-const int ABS_BACK    = 2;
-const int ABS_LEFT    = 3;
-const char* absName[4] = {"down", "west", "up", "east"};
-
-// Position change
-const int DR[4] = { 1,  0, -1,  0};
-const int DC[4] = { 0, -1,  0,  1};
-
-// Start position
-const int START_ROW = 0;                 // set to your start row
-const int START_COL = 0;                 // set to your start column
-const int START_FACING = ABS_FORWARD;    // direction the car points at power-on
-
-// ---------- Maze memory ----------
-const int ROWS = 5, COLS = 5;
-bool wallMap[ROWS][COLS][4];
-bool openMap[ROWS][COLS][4];
-bool visited[ROWS][COLS];
-
-// Finish tile for the shortest path
-const int GOAL_ROW = 4;
-const int GOAL_COL = 4;
-
-const int NODE_COUNT = ROWS * COLS;
-int shortestPath[NODE_COUNT];
-int pathLength = 0;
-bool shortestRun = false;
-
-int robotRow = START_ROW, robotCol = START_COL;
-int facing = START_FACING;
-
-int stackR[ROWS * COLS], stackC[ROWS * COLS];
-int stackTop = 0;
-
-bool halted = false;
-bool goalReached = false;                // set when exploration reaches the goal cell
-
-int lastLeftPwm = 0, lastRightPwm = 0;
-
-// Forward declarations
-void updateHeading();
-void printReadings(const char* tag);
-void timedDrive(int left, int right, int ms);
-
-// Describes one sensor: wall, open, weak, or none
-const char* sideState(uint16_t d, uint8_t st, uint16_t thr) {
-  if (st == 4 || d >= 8190) return "none";
-  if (st != 0) return "weak";
-  return d <= thr ? "wall" : "open";
+// ---------- Game scoring ----------
+void addScore(int16_t points, const char *reason) {
+  score += points;
+  Serial.print(reason);
+  Serial.print("  Score: ");
+  Serial.println(score);
 }
 
-// Smoothing filter
-struct Filter { uint16_t buf[SMOOTH_N]; int n = 0; int idx = 0; };
-Filter filt[3];
-
-void resetFilters() {
-  for (int i = 0; i < 3; i++) { filt[i].n = 0; filt[i].idx = 0; }
+// A side went from clear to blocked: count it and apply the penalty
+void wallHit(const char *reason) {
+  bumpCount++;
+  addScore(BUMP_PENALTY, reason);
 }
 
-void pushSample(int i, uint16_t d) {
-  Filter& f = filt[i];
-  f.buf[f.idx] = d;
-  f.idx = (f.idx + 1) % SMOOTH_N;
-  if (f.n < SMOOTH_N) f.n++;
+bool sameUid(const uint8_t *a, uint8_t sizeA, const uint8_t *b, uint8_t sizeB) {
+  return sizeA == sizeB && memcmp(a, b, sizeA) == 0;
 }
 
-// Median of recent samples, then average only the ones close to it.
-float smoothed(int i, bool& ok) {
-  Filter& f = filt[i];
-  ok = f.n >= 2;
-  if (!ok) return 0;
-
-  uint16_t tmp[SMOOTH_N];
-  for (int k = 0; k < f.n; k++) tmp[k] = f.buf[k];
-  for (int a = 1; a < f.n; a++) {          // insertion sort
-    uint16_t v = tmp[a];
-    int b = a - 1;
-    while (b >= 0 && tmp[b] > v) { tmp[b + 1] = tmp[b]; b--; }
-    tmp[b + 1] = v;
-  }
-  float median = tmp[f.n / 2];
-
-  float sum = 0;
-  int count = 0;
-  for (int k = 0; k < f.n; k++) {
-    if (fabsf((float)f.buf[k] - median) <= JUMP_MM) {
-      sum += f.buf[k];
-      count++;
-    }
-  }
-  return count ? sum / count : median;
-}
-
-// Stop smoothly
-void rampToStop(bool wasDriving) {
-  if (!wasDriving) {
-    stopMotors();
-    return;
-  }
-
-  const int RAMP_STEPS = 10;
-  const int RAMP_STEP_MS = 100;
-
-  for (int step = RAMP_STEPS; step >= 1; step--) {
-    float f = (float)step / RAMP_STEPS;
-    drive((int)(AUTO_SPEED * f), (int)(AUTO_RIGHT_SPEED * f));
-    unsigned long t0 = millis();
-    while (millis() - t0 < RAMP_STEP_MS) {
-      updateHeading();
-      delay(10);
-    }
-  }
-
-  // Short brake
-  digitalWrite(AIN1, HIGH); digitalWrite(AIN2, HIGH);
-  digitalWrite(BIN1, HIGH); digitalWrite(BIN2, HIGH);
-  delay(15);
-  stopMotors();
-}
-
-// IMU
-void calibrateGyro() {
-  float sumX = 0, sumY = 0, sumZ = 0;
-  int count = 0;
-  unsigned long t0 = millis();
-  while (millis() - t0 < GYRO_CAL_MS) {
-    sensors_event_t accel, gyro, temp;
-    imu.getEvent(&accel, &gyro, &temp);
-    sumX += gyro.gyro.x * 180.0 / PI;
-    sumY += gyro.gyro.y * 180.0 / PI;
-    sumZ += gyro.gyro.z * 180.0 / PI;
-    count++;
-    delay(10);
-  }
-  biasX = (count > 0) ? sumX / count : 0;
-  biasY = (count > 0) ? sumY / count : 0;
-  biasZ = (count > 0) ? sumZ / count : 0;
-  lastHeadingUs = micros();
-  telem("GYRO Z bias %+.4f deg/s", biasZ);
-}
-
-// Re-measures the Z bias while the car is stopped. Ignored if the change looks too large.
-void rezeroBias() {
-  float sum = 0;
+int gemsCollected() {
   int n = 0;
-  unsigned long t0 = millis();
-  while (millis() - t0 < REZERO_MS) {
-    sensors_event_t accel, gyro, temp;
-    imu.getEvent(&accel, &gyro, &temp);
-    sum += gyro.gyro.z * 180.0 / PI;
-    n++;
-    delay(10);
+  for (int i = 0; i < GEM_COUNT; i++) {
+    if (gemCollected[i]) n++;
   }
-  lastHeadingUs = micros();
-  if (n == 0) return;
-  float newBias = sum / n;
-  if (fabsf(newBias - biasZ) <= REZERO_MAX_CHANGE) {
-    biasZ = 0.5 * (biasZ + newBias);
-  }
+  return n;
 }
 
-// Current - Actual
-float offGrid() {
-  return yawAbs - gridYaw;
-}
-
-// Keep updating bias
-void updateHeading() {
-  sensors_event_t accel, gyro, temp;
-  imu.getEvent(&accel, &gyro, &temp);
-  float rate = IMU_SIGN * (gyro.gyro.z * 180.0 / PI) - IMU_SIGN * biasZ;
-  unsigned long now = micros();
-  yawAbs += rate * (now - lastHeadingUs) / 1000000.0;
-  lastHeadingUs = now;
-}
-
-// Stop fully before updating heading
-void settleHeading() {
-  unsigned long t0 = millis();
-  while (millis() - t0 < SETTLE_MS) {
-    updateHeading();
-    delay(10);
-  }
-}
-
-// Turns in place for ms milliseconds, integrating the gyro during the pulse
-void runPulse(bool pulseRight, int ms) {
-  if (pulseRight) drive(PULSE_SPEED, -PULSE_RIGHT_SPEED);
-  else            drive(-PULSE_SPEED, PULSE_RIGHT_SPEED);
-  unsigned long t0 = millis();
-  while (millis() - t0 < ms) {
-    updateHeading();
-    delay(5);
-  }
-  stopMotors();
-}
-
-// Once stopped, pulse until the car is square to the grid direction goal, within tolDeg.
-void straightenCar(float goal, float tolDeg) {
-  int pulseMs = PULSE_MS;
-
-  for (int pulse = 0; pulse < MAX_PULSES; pulse++) {
-    settleHeading();
-    float before = yawAbs - goal;
-
-    if (fabsf(before) <= tolDeg) {
-      telem("ACT straight, off grid %+.1f deg", before);
-      return;
-    }
-
-    bool pulseRight = before > 0;         // rotated left, so pulse right
-    telem("ACT off grid %+.1f deg, pulse %s %d ms", before, pulseRight ? "right" : "left", pulseMs);
-    runPulse(pulseRight, pulseMs);
-    settleHeading();
-    float after = yawAbs - goal;
-
-    if (fabsf(after) > fabsf(before)) {            // worse: undo and shorten
-      telem("ACT pulse made it worse (%+.1f), going back", after);
-      runPulse(!pulseRight, pulseMs);
-      pulseMs = max(MIN_PULSE_MS, pulseMs / 2);
-    } else if ((after > 0) != (before > 0)) {      // overshot to the other side: shorten
-      pulseMs = max(MIN_PULSE_MS, pulseMs / 2);
-    } else if (fabsf(before) - fabsf(after) < MIN_GAIN_DEG) {   // too weak: lengthen
-      pulseMs = min(MAX_PULSE_MS, pulseMs + PULSE_STEP_MS);
-    }
-  }
-
-  settleHeading();
-  telem("ACT still off grid %+.1f deg after pulses", yawAbs - goal);
-}
-
-// Turns by targetDeg as measured by the gyro, stopping when the gyro reaches it.
-void turn90(bool toLeft, float targetDeg) {
-  yawDeg = 0;
-  rawYawDeg = 0;
-  const float TARGET = targetDeg;
-  unsigned long t0 = millis();
-  lastHeadingUs = micros();
-
-  if (toLeft) drive(-AUTO_SPEED, AUTO_RIGHT_SPEED);   // counterclockwise
-  else        drive( AUTO_SPEED, -AUTO_RIGHT_SPEED);  // clockwise
-
-  while (true) {
-    sensors_event_t accel, gyro, temp;
-    imu.getEvent(&accel, &gyro, &temp);
-
-    float rawVel  = IMU_SIGN * (gyro.gyro.z * 180.0 / PI);
-    float biasVel = IMU_SIGN * biasZ;
-    float corrVel = rawVel - biasVel;
-
-    unsigned long now = micros();
-    float dt = (now - lastHeadingUs) / 1000000.0;
-    lastHeadingUs = now;
-
-    rawYawDeg += rawVel * dt;
-    yawDeg    += corrVel * dt;
-    yawAbs    += corrVel * dt;
-
-    if (toLeft && yawDeg >= TARGET) break;
-    if (!toLeft && yawDeg <= -TARGET) break;
-    if (millis() - t0 > TURN_TIMEOUT_MS) {
-      telem("ACT turn timeout, gyro only %.1f deg", yawDeg);
-      break;
-    }
-    delay(5);
-  }
-  stopMotors();
-  telem("ACT turned %s, gyro %.1f deg", toLeft ? "left" : "right", fabsf(yawDeg));
-}
-
-// Round an angle to the nearest grid direction (multiple of 90 degrees)
-float nearestGrid(float deg) {
-  return round(deg / 90.0) * 90.0;
-}
-
-void turnTo(int target) {
-  int diff = (target - facing + 4) % 4;
-  if (diff == 0) return;
-  if (diff == 1)      { telem("ACT turn right, now facing %s", absName[target]); pivot(false); }
-  else if (diff == 3) { telem("ACT turn left, now facing %s", absName[target]);  pivot(true); }
-  else                { telem("ACT turn around, now facing %s", absName[target]); pivot(false); pivot(false); }
-  facing = target;
-  printReadings("TURN");
-}
-
-// Turns 90 degrees then centers. The new grid direction is the previous one plus or minus 90.
-void pivot(bool toLeft) {
-  settleHeading();
-  float tilt = offGrid();
-  float target = toLeft ? TURN_TARGET_DEG - TURN_TILT_GAIN * tilt
-                        : TURN_TARGET_DEG + TURN_TILT_GAIN * tilt;
-  if (target < TURN_MIN_DEG) target = TURN_MIN_DEG;
-  if (target > TURN_MAX_DEG) target = TURN_MAX_DEG;
-
-  float goal = gridYaw + (toLeft ? 90.0 : -90.0);
-
-  telem("ACT turning %s %.1f deg (off grid %+.1f)", toLeft ? "left" : "right", target, tilt);
-  turn90(toLeft, target);
-  gridYaw = goal;
-
-  for (int t = 0; t < TURN_REORIENT_TRIES; t++) {
-    straightenCar(goal, TURN_DRIFT_TOL_DEG);
-    settleHeading();
-    if (fabsf(offGrid()) <= TURN_DRIFT_TOL_DEG) break;
-  }
-  telem("ACT reoriented, off grid %+.1f deg", offGrid());
-}
-
-// Read one ToF and save its range status. Use 8190 to represent no range.
-uint16_t readSensor(int i) {
-  VL53L0X_RangingMeasurementData_t m;
-  tof[i].rangingTest(&m, false);
-  rstat[i] = m.RangeStatus;
-  return (m.RangeStatus == 4) ? 8190 : m.RangeMilliMeter;
-}
-
-void readToFs() {
+// Tells the nav board which gem was collected, and how many there are now
+void sendGemEvent(uint8_t idx) {
+  uint8_t pkt[3] = {GEM_PACKET_TAG, idx, (uint8_t)gemsCollected()};
   for (int i = 0; i < 3; i++) {
-    dist[i] = readSensor(i);
-    if (dist[i] < 8190) pushSample(i, dist[i]);
-  }
-}
-
-void settleReadings() {
-  resetFilters();
-  for (int k = 0; k < SETTLE_READS; k++) {
-    readToFs();
-    delay(30);
-  }
-}
-
-void printReadings(const char* tag) {
-  settleReadings();
-  int fr = robotRow + DR[facing];
-  int fc = robotCol + DC[facing];
-  telem("%s (%d,%d) facing (%d,%d): F=%d(%s) L=%d(%s) R=%d(%s)",
-        tag, robotRow, robotCol, fr, fc,
-        dist[0], sideState(dist[0], rstat[0], FRONT_WALL_MM),
-        dist[1], sideState(dist[1], rstat[1], LEFT_WALL_MM),
-        dist[2], sideState(dist[2], rstat[2], RIGHT_WALL_MM));
-}
-
-// Centering between side walls
-float centerError(bool& valid) {
-  bool okL, okR;
-  float l = smoothed(1, okL);
-  float r = smoothed(2, okR);
-  valid = okL && okR && l <= LEFT_WALL_MM && r <= RIGHT_WALL_MM;
-  return (l - r) - (CENTER_L_MM - CENTER_R_MM);
-}
-
-void nudgeSideways(bool toLeft) {
-  turn90(toLeft, NUDGE_DEG);
-  drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
-  unsigned long t0 = millis();
-  while (millis() - t0 < NUDGE_MS) {
-    updateHeading();
-    delay(5);
-  }
-  stopMotors();
-  turn90(!toLeft, NUDGE_DEG);
-}
-
-void checkCentering() {
-  settleReadings();
-  bool valid;
-  float e = centerError(valid);
-  if (!valid) {
-    telem("ACT centering skipped, need both side walls");
-    return;
-  }
-  if (fabsf(e) <= CENTER_TOL_MM) {
-    telem("ACT centered, error %+.0f mm", e);
-    return;
-  }
-  telem("ACT off center %+.0f mm", e);
-  if (CENTER_FIX_ENABLED) {
-    nudgeSideways(e > 0);   // too close to the right wall: move left
-    settleReadings();
-    bool v2;
-    float e2 = centerError(v2);
-    if (v2) telem("ACT after nudge, error %+.0f mm", e2);
-  }
-}
-
-// Back up a little if the front wall is too close (uses the gyro, gentle speed)
-void backOffIfTooClose() {
-  for (int step = 0; step < MAX_BACK_STEPS; step++) {
-    settleReadings();
-    bool ok;
-    float f = smoothed(0, ok);
-    if (!ok || f >= FRONT_MIN_MM) return;
-    telem("ACT back to correct, front %.0f mm, moving back %d ms", f, BACK_STEP_MS);
-    timedDrive(-PULSE_SPEED, -PULSE_RIGHT_SPEED, BACK_STEP_MS);
-  }
-}
-
-// Move forward a little if the front wall is too far (uses the gyro, gentle speed)
-void forwardToWall() {
-  for (int step = 0; step < MAX_FORWARD_STEPS; step++) {
-    settleReadings();
-    bool ok;
-    float f = smoothed(0, ok);
-    if (!ok || f <= FRONT_MAX_MM || f > FRONT_SEEN_MM) return;
-    telem("ACT forward to correct, front %.0f mm, moving forward %d ms", f, FORWARD_STEP_MS);
-    timedDrive(PULSE_SPEED, PULSE_RIGHT_SPEED, FORWARD_STEP_MS);
-  }
-}
-
-// Mapping
-bool inBounds(int row, int col) {
-  return row >= 0 && row < ROWS && col >= 0 && col < COLS;
-}
-
-void setWall(int row, int col, int dir) {
-  if (!inBounds(row, col)) return;
-  wallMap[row][col][dir] = true;
-  openMap[row][col][dir] = false;
-  int nr = row + DR[dir], nc = col + DC[dir];
-  if (inBounds(nr, nc)) {
-    wallMap[nr][nc][(dir + 2) % 4] = true;
-    openMap[nr][nc][(dir + 2) % 4] = false;
-  }
-}
-
-void setOpen(int row, int col, int dir) {
-  if (!inBounds(row, col)) return;
-  int nr = row + DR[dir], nc = col + DC[dir];
-  if (!inBounds(nr, nc)) return;
-  int opposite = (dir + 2) % 4;
-  if (wallMap[row][col][dir] || wallMap[nr][nc][opposite]) return;
-  openMap[row][col][dir] = true;
-  openMap[nr][nc][opposite] = true;
-}
-
-void initMazeBoundaries() {
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      for (int d = 0; d < 4; d++) {
-        if (!inBounds(r + DR[d], c + DC[d])) setWall(r, c, d);
-      }
-    }
-  }
-}
-
-void recordSide(int sensor, int dir, uint16_t threshold) {
-  bool ok;
-  float reading = smoothed(sensor, ok);
-  if (!ok) return;
-  if (reading <= threshold) {
-    setWall(robotRow, robotCol, dir);
-  } else if (rstat[sensor] == 0 && dist[sensor] > threshold && dist[sensor] < 8190) {
-    setOpen(robotRow, robotCol, dir);
-  }
-}
-
-// Driving
-bool driveTile(bool knownOpen) {
-  unsigned long start = millis();
-  unsigned long lastLog = start;
-  resetFilters();
-  lastLeftPwm = 0;
-  lastRightPwm = 0;
-  telem("ACT moving forward into cell, up to %d ms", TILE_MS);
-
-  const uint16_t stopMm = knownOpen ? KNOWN_OPEN_STOP_MM : FRONT_WALL_MM;
-
-  while (millis() - start < TILE_MS) {
-    readToFs();
-    updateHeading();
-
-    bool okF;
-    float fF = smoothed(0, okF);
-
-    if (okF && fF <= stopMm) {
-      telem("ACT stop, front %s at %.0f mm, after %lu ms",
-            knownOpen ? "obstacle" : "wall", fF, (unsigned long)(millis() - start));
-      if (shortestRun) {
-        // A replay obstruction makes localization uncertain. Stop now and do not try another move.
-        stopMotors();
-        digitalWrite(STBY, LOW);
-      } else {
-        rampToStop(lastLeftPwm != 0 || lastRightPwm != 0);
-        if (!knownOpen) setWall(robotRow, robotCol, facing);
-      }
-      return false;
-    }
-
-    drive(AUTO_SPEED, AUTO_RIGHT_SPEED);
-    lastLeftPwm = AUTO_SPEED;
-    lastRightPwm = AUTO_RIGHT_SPEED;
-
-    if (millis() - lastLog >= 100) {
-      lastLog = millis();
-      telem("ACT straight at %lu ms (F=%d L=%d R=%d) off grid %+.1f",
-            (unsigned long)(millis() - start), dist[0], dist[1], dist[2], offGrid());
-    }
-
-    delay(LOOP_MS);
-  }
-  telem("ACT stop, cell done after %d ms", TILE_MS);
-  rampToStop(lastLeftPwm != 0 || lastRightPwm != 0);
-  return true;
-}
-
-// Crash recovery
-int readSideMedian(int sensorIdx) {
-  uint16_t v[3];
-  for (int k = 0; k < 3; k++) {
-    v[k] = readSensor(sensorIdx);
+    esp_now_send(senderMAC, pkt, 3);
     delay(20);
   }
-  for (int a = 0; a < 2; a++) {
-    for (int b = 0; b < 2 - a; b++) {
-      if (v[b] > v[b + 1]) { uint16_t t = v[b]; v[b] = v[b + 1]; v[b + 1] = t; }
-    }
-  }
-  return (v[1] >= 8190) ? -1 : (int)v[1];
 }
 
-void timedDrive(int left, int right, int ms) {
-  drive(left, right);
-  unsigned long t0 = millis();
-  while (millis() - t0 < ms) {
-    updateHeading();
-    delay(5);
-  }
-  stopMotors();
+// 0 = not reached, 1 = reached but gems missing, 2 = reached and eligible, 3 = exit awarded
+uint8_t exitState() {
+  if (exitAwarded) return 3;
+  if (!exitReached) return 0;
+  return exitEligible ? 2 : 1;
 }
 
-void crashSettle() {
-  unsigned long t0 = millis();
-  while (millis() - t0 < CRASH_SETTLE_MS) {
-    updateHeading();
-    delay(10);
-  }
-}
+// Called for every card read. Gems score once each, only before the exit card.
+void onCardRead(const uint8_t *uid, uint8_t size) {
+  if (size != 4) return;
 
-int recoverSide(int sensorIdx, bool pivotAwayLeft, int crashMm,
-                int winMin, int winMax, const char* name) {
-  int r = readSideMedian(sensorIdx);
-  if (r < 0 || r >= crashMm) return 0;
-
-  telem("CRASH %s %d mm, backing up", name, r);
-  timedDrive(-BACK_SPEED, -BACK_RIGHT_SPEED, BACK_STEP_MS);
-  crashSettle();
-
-  int pulseMs = CRASH_PIVOT_MS;
-  int lastDir = 0;
-
-  for (int p = 0; p < CRASH_MAX_PIVOTS; p++) {
-    r = readSideMedian(sensorIdx);
-    if (r < 0) {
-      telem("CRASH %s sensor lost, stopping recovery", name);
-      return 2;
-    }
-    if (r >= winMin && r <= winMax) {
-      telem("CRASH %s recovered, %d mm", name, r);
-      return 1;
-    }
-
-    bool tooClose = r < winMin;
-    bool turnLeft = tooClose ? pivotAwayLeft : !pivotAwayLeft;
-    int dir = turnLeft ? 1 : -1;
-
-    // Direction flipped: we overshot the window, so use a smaller pulse
-    if (lastDir != 0 && dir != lastDir) {
-      pulseMs = max(CRASH_PIVOT_MIN_MS, pulseMs / 2);
-    }
-    lastDir = dir;
-
-    telem("CRASH %s pivot %s, %d mm, %d ms",
-          name, turnLeft ? "left" : "right", r, pulseMs);
-    if (turnLeft) timedDrive(-PULSE_SPEED, PULSE_RIGHT_SPEED, pulseMs);
-    else          timedDrive(PULSE_SPEED, -PULSE_RIGHT_SPEED, pulseMs);
-    crashSettle();
-  }
-
-  // The last pivot may have reached the window
-  r = readSideMedian(sensorIdx);
-  if (r >= winMin && r <= winMax) {
-    telem("CRASH %s recovered, %d mm", name, r);
-    return 1;
-  }
-  telem("CRASH %s not recovered", name);
-  return 2;
-}
-
-// Returns true if a crash happened (whether or not it was recovered)
-bool crashRecover() {
-  int right = recoverSide(2, true,  RIGHT_CRASH_MM, RIGHT_WIN_MIN_MM, RIGHT_WIN_MAX_MM, "RIGHT");
-  int left  = recoverSide(1, false, LEFT_CRASH_MM,  LEFT_WIN_MIN_MM,  LEFT_WIN_MAX_MM,  "LEFT");
-
-  if (right == 0 && left == 0) return false;          // no crash
-
-  if (right == 2 || left == 2) {
-    telem("CRASH not recovered, no forward pulses");  // do not drive into the wall
-    return true;
-  }
-
-  telem("CRASH recovered, forward %d pulses", CRASH_FWD_PULSES);
-  for (int i = 0; i < CRASH_FWD_PULSES; i++) {
-    timedDrive(AUTO_SPEED, AUTO_RIGHT_SPEED, CRASH_FWD_MS);
-    crashSettle();
-  }
-  return true;
-}
-
-// Cell moves
-void ensureSquare() {
-  settleHeading();
-  if (fabsf(offGrid()) > TURN_DRIFT_TOL_DEG) {
-    telem("ACT not square before forward, off grid %+.1f deg", offGrid());
-    straightenCar(gridYaw, TURN_DRIFT_TOL_DEG);
-  }
-}
-
-bool moveCell() {
-  ensureSquare();
-  if (shortestRun && fabsf(offGrid()) > TURN_DRIFT_TOL_DEG) {
-    telem("RUN HALT: cannot align before move (error %+.1f deg)", offGrid());
-    stopMotors();
-    digitalWrite(STBY, LOW);
-    return false;
-  }
-
-  bool knownOpen = openMap[robotRow][robotCol][facing];
-
-  if (!driveTile(knownOpen)) {
-    if (shortestRun) return false;
-    backOffIfTooClose();
-    forwardToWall();
-    straightenCar(gridYaw, DRIFT_TOL_DEG);
-    return false;
-  }
-  backOffIfTooClose();
-  forwardToWall();
-  straightenCar(gridYaw, DRIFT_TOL_DEG);
-  crashRecover();
-  checkCentering();
-  rezeroBias();
-  if (!shortestRun) setOpen(robotRow, robotCol, facing);
-  robotRow += DR[facing];
-  robotCol += DC[facing];
-  printReadings("FWD");
-  telem("ACT moved to (%d,%d)", robotRow, robotCol);
-  return true;
-}
-
-void sense() {
-  backOffIfTooClose();
-  forwardToWall();
-  straightenCar(gridYaw, DRIFT_TOL_DEG);   // correct any drift from the nudges above
-  settleReadings();
-  recordSide(0, facing, FRONT_WALL_MM);
-  recordSide(1, (facing + 3) % 4, LEFT_WALL_MM);
-  recordSide(2, (facing + 1) % 4, RIGHT_WALL_MM);
-
-  int fr = robotRow + DR[facing];
-  int fc = robotCol + DC[facing];
-  telem("CELL (%d,%d) facing (%d,%d): F=%d(%s) L=%d(%s) R=%d(%s)",
-        robotRow, robotCol, fr, fc,
-        dist[0], sideState(dist[0], rstat[0], FRONT_WALL_MM),
-        dist[1], sideState(dist[1], rstat[1], LEFT_WALL_MM),
-        dist[2], sideState(dist[2], rstat[2], RIGHT_WALL_MM));
-  delay(CELL_STOP_MS);
-}
-
-void pushCell(int r, int c) {
-  stackR[stackTop] = r;
-  stackC[stackTop] = c;
-  stackTop++;
-}
-
-// Exploration (DFS with a stack). Stops early when the goal cell is reached.
-void exploreMaze() {
-  visited[robotRow][robotCol] = true;
-  sense();
-  pushCell(robotRow, robotCol);
-
-  while (stackTop > 0 && !halted && !goalReached) {
-    int r = stackR[stackTop - 1];
-    int c = stackC[stackTop - 1];
-
-    int next = -1;
-    for (int d = 0; d < 4; d++) {
-      int nr = r + DR[d], nc = c + DC[d];
-      if (nr < 0 || nr >= ROWS || nc < 0 || nc >= COLS) continue;
-      if (wallMap[r][c][d]) continue;
-      if (visited[nr][nc]) continue;
-      next = d;
-      break;
-    }
-
-    if (next >= 0) {
-      telem("go %s from (%d,%d)", absName[next], r, c);
-      turnTo(next);
-      if (!moveCell()) {
-        sense();
-        continue;
-      }
-      visited[robotRow][robotCol] = true;
-      sense();
-
-      if (robotRow == GOAL_ROW && robotCol == GOAL_COL) {
-        goalReached = true;
-        telem("GOAL (%d,%d) reached, exploration stopped", robotRow, robotCol);
-        break;
-      }
-      pushCell(robotRow, robotCol);
+  if (sameUid(uid, size, EXIT_UID, EXIT_UID_SIZE)) {
+    if (exitReached) return;
+    exitReached = true;
+    exitEligible = (gemsCollected() == GEM_COUNT);
+    if (exitEligible) {
+      Serial.println("EXIT card read. All gems found. Enter the code on the nav board for +500.");
     } else {
-      stackTop--;
-      if (stackTop == 0) break;
-      int pr = stackR[stackTop - 1];
-      int pc = stackC[stackTop - 1];
-      int back = -1;
-      for (int d = 0; d < 4; d++) {
-        if (r + DR[d] == pr && c + DC[d] == pc) back = d;
+      Serial.println("EXIT card read, but not all gems were collected. No +500 possible.");
+    }
+    return;
+  }
+
+  if (exitReached) {
+    Serial.println("Gem after exit card. No points.");
+    return;
+  }
+
+  for (int i = 0; i < GEM_COUNT; i++) {
+    if (sameUid(uid, size, GEM_UIDS[i], GEM_UID_SIZE)) {
+      if (gemCollected[i]) {
+        Serial.println("Gem already counted");
+        return;
       }
-      if (back < 0) { halted = true; telem("HALT: no route back from (%d,%d)", r, c); break; }
-      telem("dead end at (%d,%d), back %s", r, c, absName[back]);
-      turnTo(back);
-      if (!moveCell()) {
-        halted = true;
-        telem("HALT: could not drive back to (%d,%d)", pr, pc);
-        break;
-      }
+      gemCollected[i] = true;
+      sendGemEvent(i);
+      addScore(GEM_POINTS, "New gem +100");
+      return;
     }
   }
 
+  Serial.println("Unknown card. No points.");
+}
+
+// Save a new high score in flash
+void updateHighScore() {
+  if (score > highScore) {
+    if (prefs.putShort("highscore", score) == 2) {
+      highScore = score;
+      Serial.print("NEW HIGH SCORE: ");
+      Serial.println(highScore);
+    } else {
+      Serial.println("High score save failed");
+    }
+  }
+}
+
+// Awards the exit points only after all gems, then the exit card, then the correct code
+void checkExitCode() {
+  if (!codeReceived) return;
+  codeReceived = false;
+
+  if (!exitReached) {
+    Serial.println("Code received before exit card. Ignored.");
+    return;
+  }
+  if (!exitEligible) {
+    Serial.println("Code correct, but not all gems were collected first. No +500.");
+    return;
+  }
+  if (!exitAwarded) {
+    exitAwarded = true;
+    addScore(EXIT_POINTS, "Code correct after exit! +500");
+    if (timeTaken < 45)       addScore(400, "Time bonus +400");
+    else if (timeTaken < 90)  addScore(300, "Time bonus +300");
+    else if (timeTaken < 135) addScore(200, "Time bonus +200");
+    else if (timeTaken < 180) addScore(100, "Time bonus +100");
+
+    // Save high score after all points are awarded
+    updateHighScore();
+  }
+}
+
+void resetGame() {
+  // Stop the motors and clear pending autonomous start
+  currentCmd = CMD_STOP;
+  autoRequested = false;
   stopMotors();
-  if (goalReached) {
-    rgbLedWrite(RGB_LED_PIN, 0, 255, 0);       // green: at goal, return to start now
-    telem("EXPLORE DONE at goal");
-  } else {
-    telem(halted ? "EXPLORE STOPPED EARLY" : "EXPLORE COMPLETE");
-  }
+
+  // Reset score and collected gems
+  score = 0;
+  bumpCount = 0;
+  for (int i = 0; i < GEM_COUNT; i++) gemCollected[i] = false;
+
+  // Reset exit state
+  exitReached = false;
+  exitEligible = false;
+  exitAwarded = false;
+  codeReceived = false;
+  timeTaken = 0;
+
+  // Reset terrain effects
+  terrainStop = false;
+  boostActive = false;
+  currentTerrain = TERRAIN_NONE;
+
+  // Force the updated score to be sent
+  lastScoreSend = millis() - SCORE_SEND_MS;
+
+  // High score is preserved
+  Serial.println("Game reset. Score: 0");
+  Serial.print("High score: ");
+  Serial.println(highScore);
 }
 
-char mapSymbol(int r, int c, int d) {
-  if (wallMap[r][c][d]) return '#';
-  if (openMap[r][c][d]) return '.';
-  return '?';
+// Sends the score and high score to the nav board, and repeats them so a lost packet is corrected
+void sendScore() {
+  unsigned long now = millis();
+  if (score == lastScoreSent && now - lastScoreSend < SCORE_SEND_MS) return;
+  lastScoreSent = score;
+  lastScoreSend = now;
+  uint16_t u = (uint16_t)score;
+  uint16_t h = (uint16_t)highScore;
+  uint8_t pkt[5] = {SCORE_PACKET_TAG,
+                    (uint8_t)(u & 0xFF), (uint8_t)(u >> 8),
+                    (uint8_t)(h & 0xFF), (uint8_t)(h >> 8)};
+  esp_now_send(senderMAC, pkt, 5);
 }
 
-void printMap() {
-  for (int r = 0; r < ROWS; r++) {
-    char line[128];
-    int p = 0;
-    for (int c = 0; c < COLS; c++) {
-      p += snprintf(line + p, sizeof(line) - p, "%c%c%c%c ",
-        mapSymbol(r, c, ABS_FORWARD),
-        mapSymbol(r, c, ABS_RIGHT),
-        mapSymbol(r, c, ABS_BACK),
-        mapSymbol(r, c, ABS_LEFT));
-    }
-    telem("%s", line);
-  }
+// Sends bumps, gems and exit state to the nav board for the web page
+void sendStats() {
+  static unsigned long lastStats = 0;
+  unsigned long now = millis();
+  if (now - lastStats < SCORE_SEND_MS) return;
+  lastStats = now;
+  uint8_t pkt[5] = {STATS_PACKET_TAG,
+                    (uint8_t)(bumpCount & 0xFF), (uint8_t)(bumpCount >> 8),
+                    (uint8_t)gemsCollected(),
+                    exitState()};
+  esp_now_send(senderMAC, pkt, 5);
 }
 
-// Dijkstra: shortest path on the explored maze
-int cellId(int r, int c) { return r * COLS + c; }
-
-bool usableEdge(int r, int c, int d) {
-  if (!inBounds(r, c) || !visited[r][c]) return false;
-  int nr = r + DR[d], nc = c + DC[d];
-  if (!inBounds(nr, nc) || !visited[nr][nc]) return false;
-  int opposite = (d + 2) % 4;
-  return openMap[r][c][d] && openMap[nr][nc][opposite] &&
-         !wallMap[r][c][d] && !wallMap[nr][nc][opposite];
+// ---------- Distance sensors (manual mode) ----------
+bool updateBlock(bool blocked, uint16_t d, uint16_t stopMM, uint16_t resumeMM) {
+  if (!blocked && d <= stopMM) return true;
+  if (blocked && d > resumeMM) return false;
+  return blocked;
 }
 
-bool findShortestPath(int goalRow, int goalCol) {
-  pathLength = 0;
-  if (!inBounds(goalRow, goalCol) || !visited[goalRow][goalCol] ||
-      !visited[START_ROW][START_COL]) {
-    telem("DIJKSTRA FAIL: start or goal not mapped");
-    return false;
-  }
-
-  const int INF = 1000000;
-  int distance[NODE_COUNT];
-  int previous[NODE_COUNT];
-  for (int i = 0; i < NODE_COUNT; i++) {
-    distance[i] = INF;
-    previous[i] = -1;
-  }
-
-  using Entry = std::pair<int, int>;
-  std::priority_queue<Entry, std::vector<Entry>, std::greater<Entry>> pq;
-  int start = cellId(START_ROW, START_COL);
-  int goal = cellId(goalRow, goalCol);
-  distance[start] = 0;
-  pq.push({0, start});
-
-  while (!pq.empty()) {
-    Entry current = pq.top();
-    pq.pop();
-    int cost = current.first;
-    int u = current.second;
-    if (cost != distance[u]) continue;
-    if (u == goal) break;
-
-    int r = u / COLS, c = u % COLS;
-    for (int d = 0; d < 4; d++) {
-      if (!usableEdge(r, c, d)) continue;
-      int v = cellId(r + DR[d], c + DC[d]);
-      int newCost = cost + 1;
-      if (newCost < distance[v]) {
-        distance[v] = newCost;
-        previous[v] = u;
-        pq.push({newCost, v});
-      }
-    }
-  }
-
-  if (distance[goal] == INF) {
-    telem("DIJKSTRA FAIL: no confirmed route to (%d,%d)", goalRow, goalCol);
-    return false;
-  }
-
-  for (int v = goal; v != -1; v = previous[v]) {
-    if (pathLength >= NODE_COUNT) {
-      pathLength = 0;
-      return false;
-    }
-    shortestPath[pathLength++] = v;
-    if (v == start) break;
-  }
-  if (shortestPath[pathLength - 1] != start) {
-    pathLength = 0;
-    return false;
-  }
-  for (int i = 0; i < pathLength / 2; i++) {
-    int tmp = shortestPath[i];
-    shortestPath[i] = shortestPath[pathLength - 1 - i];
-    shortestPath[pathLength - 1 - i] = tmp;
-  }
-
-  telem("DIJKSTRA COMPLETE: %d moves, %d mm nominal distance", distance[goal], distance[goal] * CELL_MM);
-  for (int i = 0; i < pathLength; i++) {
-    telem("PATH %02d: (%d,%d)", i, shortestPath[i] / COLS, shortestPath[i] % COLS);
-  }
-  return true;
+void reportDistance(uint16_t mm) {
+  uint8_t pkt[3] = {DIST_PACKET_TAG, (uint8_t)(mm & 0xFF), (uint8_t)(mm >> 8)};
+  esp_now_send(senderMAC, pkt, 3);
 }
 
-// ---------- Return to start (car is at goal; 20 s to move it to start) ----------
-void waitForReposition() {
-  stopMotors();
-  digitalWrite(STBY, LOW);                    // motors off so the car can be moved by hand
-  rgbLedWrite(RGB_LED_PIN, 0, 255, 0);        // green while waiting
-  telem("REPOSITION: place robot at (%d,%d), facing %s, within %lu s",
-        START_ROW, START_COL, absName[START_FACING], REPOSITION_MS / 1000);
+void updateDistances() {
+  for (int i = 0; i < NUM_TOF; i++) {
+    VL53L0X_RangingMeasurementData_t m;
+    tof[i].rangingTest(&m, false);
+    sensDist[i] = (m.RangeStatus == 4) ? 8190 : m.RangeMilliMeter;   // 4 = out of range
+  }
 
-  unsigned long start = millis();
-  while (millis() - start < REPOSITION_MS) {
+  bool wasFront = frontBlocked;
+  bool wasLeft = leftBlocked;
+  bool wasRight = rightBlocked;
+
+  frontBlocked = updateBlock(frontBlocked, sensDist[SENSOR_FRONT], FRONT_STOP_MM, FRONT_RESUME_MM);
+  leftBlocked  = updateBlock(leftBlocked,  sensDist[SENSOR_LEFT],  LEFT_STOP_MM,  LEFT_RESUME_MM);
+  rightBlocked = updateBlock(rightBlocked, sensDist[SENSOR_RIGHT], RIGHT_STOP_MM, RIGHT_RESUME_MM);
+
+  // Wall penalty -20 each time a side goes from clear to blocked
+  if (!wasFront && frontBlocked) wallHit("Wall hit front -20");
+  if (!wasLeft  && leftBlocked)  wallHit("Wall hit left -20");
+  if (!wasRight && rightBlocked) wallHit("Wall hit right -20");
+
+  reportDistance(sensDist[SENSOR_FRONT]);   // nav board uses front
+
+  // Left/right distances and blocked flags for the nav board's status line
+  uint16_t leftMM = sensDist[SENSOR_LEFT];
+  uint16_t rightMM = sensDist[SENSOR_RIGHT];
+  uint8_t flags = (frontBlocked ? 1 : 0) | (leftBlocked ? 2 : 0) | (rightBlocked ? 4 : 0);
+  uint8_t sidePkt[6] = {SIDE_PACKET_TAG,
+                        (uint8_t)(leftMM & 0xFF), (uint8_t)(leftMM >> 8),
+                        (uint8_t)(rightMM & 0xFF), (uint8_t)(rightMM >> 8),
+                        flags};
+  esp_now_send(senderMAC, sidePkt, 6);
+}
+
+// Turn each sensor on one at a time and give it its own address
+bool initToFs() {
+  for (int i = 0; i < NUM_TOF; i++) {
+    pinMode(XSHUT_PINS[i], OUTPUT);
+    digitalWrite(XSHUT_PINS[i], LOW);        // hold all sensors off
+  }
+  delay(10);
+
+  bool allOk = true;
+  for (int i = 0; i < NUM_TOF; i++) {
+    digitalWrite(XSHUT_PINS[i], HIGH);       // this sensor wakes at 0x29
     delay(10);
+    if (tof[i].begin(TOF_ADDR[i])) {
+      Serial.print("ToF ");
+      Serial.print(i);
+      Serial.print(" ready at 0x");
+      Serial.println(TOF_ADDR[i], HEX);
+    } else {
+      Serial.print("ToF ");
+      Serial.print(i);
+      Serial.println(" not found. Check wiring.");
+      allOk = false;
+    }
   }
-
-  robotRow = START_ROW;
-  robotCol = START_COL;
-  facing = START_FACING;
-  yawAbs = 0;
-  gridYaw = 0;
-  yawDeg = 0;
-  rawYawDeg = 0;
-  lastLeftPwm = 0;
-  lastRightPwm = 0;
-  resetFilters();
-  lastHeadingUs = micros();
-  stopMotors();
-  digitalWrite(STBY, HIGH);
-  rgbLedWrite(RGB_LED_PIN, 0, 0, 0);          // LED off: shortest path starts now
+  return allOk;
 }
 
-// ---------- Replay the shortest path ----------
-bool followShortestPath() {
-  shortestRun = true;
-  telem("RUN START: %d moves", pathLength - 1);
+// ---------- RFID (RC522) ----------
+bool initRfid() {
+  Serial.println("=== RC522 RFID TEST ===");
 
-  for (int i = 1; i < pathLength; i++) {
-    int nr = shortestPath[i] / COLS, nc = shortestPath[i] % COLS;
-    int dir = -1;
-    for (int d = 0; d < 4; d++) {
-      if (robotRow + DR[d] == nr && robotCol + DC[d] == nc) {
-        dir = d;
-        break;
-      }
-    }
-    if (dir < 0 || !usableEdge(robotRow, robotCol, dir)) {
-      telem("RUN HALT: invalid planned edge to (%d,%d)", nr, nc);
-      halted = true;
-      break;
-    }
+  SPI.begin(SCK_PIN, MISO_PIN, MOSI_PIN, SS_PIN);
 
-    telem("RUN STEP %d/%d: (%d,%d) -> (%d,%d), %s", i, pathLength - 1,
-          robotRow, robotCol, nr, nc, absName[dir]);
-    turnTo(dir);
-    if (!moveCell() || robotRow != nr || robotCol != nc) {
-      telem("RUN HALT: move failed; physical position may be uncertain");
-      halted = true;
-      break;
-    }
-  }
+  mfrc522.PCD_Init();
+  delay(4);
 
-  stopMotors();
-  digitalWrite(STBY, LOW);
-  shortestRun = false;
-  if (halted) {
-    rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
+  mfrc522.PCD_DumpVersionToSerial();
+
+  byte v = mfrc522.PCD_ReadRegister(MFRC522::VersionReg);
+  if (v == 0x00 || v == 0xFF) {        // no response = wiring problem
+    Serial.println("RFID not found. Check wiring.");
     return false;
   }
-  rgbLedWrite(RGB_LED_PIN, 0, 0, 255);
-  telem("RUN COMPLETE: exit (%d,%d), %d moves, %d cells including start",
-        robotRow, robotCol, pathLength - 1, pathLength);
+
+  Serial.println(F("Scan PICC to see UID, SAK, type, and data blocks..."));
   return true;
 }
 
-// ---------- Run control (called from manual.ino loop() on a nav button press) ----------
-void resetMaze() {
-  for (int r = 0; r < ROWS; r++) {
-    for (int c = 0; c < COLS; c++) {
-      visited[r][c] = false;
-      for (int d = 0; d < 4; d++) {
-        wallMap[r][c][d] = false;
-        openMap[r][c][d] = false;
-      }
-    }
+void readRfid() {
+  if (!rfidOk) return;
+
+  unsigned long now = millis();
+  if (now - lastRfidStatus >= RFID_STATUS_MS) {
+    lastRfidStatus = now;
+    Serial.println("RFID: waiting for card...");
   }
-  pathLength = 0;
-  stackTop = 0;
-  halted = false;
-  goalReached = false;
-  shortestRun = false;
-  robotRow = START_ROW;
-  robotCol = START_COL;
-  facing = START_FACING;
-  yawAbs = 0;
-  gridYaw = 0;
-  yawDeg = 0;
-  rawYawDeg = 0;
-  lastLeftPwm = 0;
-  lastRightPwm = 0;
-  resetFilters();
+
+  if (!mfrc522.PICC_IsNewCardPresent()) return;
+  if (!mfrc522.PICC_ReadCardSerial()) return;
+
+  Serial.print("RFID card UID:");
+  for (byte i = 0; i < mfrc522.uid.size; i++) {
+    Serial.print(mfrc522.uid.uidByte[i] < 0x10 ? " 0" : " ");
+    Serial.print(mfrc522.uid.uidByte[i], HEX);
+  }
+  Serial.println();
+
+  onCardRead(mfrc522.uid.uidByte, mfrc522.uid.size);
+
+  mfrc522.PICC_HaltA();         // stop talking to this card so it isn't read again right away
+  mfrc522.PCD_StopCrypto1();
 }
 
-void runAutonomous() {
-  if (!imuOk) return;          // no IMU: the run cannot be done safely
+// ---------- Color ----------
+void calibrateWhite() {
+  Serial.println("Place a WHITE card in front of the sensor. Starting in 5 s...");
+  delay(5000);
+  uint16_t r, g, b;
+  long sr = 0, sg = 0, sb = 0;
+  for (int i = 0; i < 10; i++) {
+    apds.readRedLight(r);
+    apds.readGreenLight(g);
+    apds.readBlueLight(b);
+    sr += r;
+    sg += g;
+    sb += b;
+    delay(150);
+  }
+  rW = sr / 10.0;
+  gW = sg / 10.0;
+  bW = sb / 10.0;
+  Serial.print("White reference  R:");
+  Serial.print(rW, 0);
+  Serial.print("  G:");
+  Serial.print(gW, 0);
+  Serial.print("  B:");
+  Serial.println(bW, 0);
+}
 
-  resetMaze();
-  stopMotors();
-  digitalWrite(STBY, HIGH);
+String classifyColor(uint16_t r, uint16_t g, uint16_t b) {
+  float rs = r / rW;
+  float gs = g / gW;
+  float bs = b / bW;
 
-  calibrateGyro();             // car must be still; the button is pressed after a manual run
-  yawAbs = 0;
-  gridYaw = 0;
+  if (rs < 0.3 && gs < 0.3 && bs < 0.3) return "Too dark to read";
 
-  rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
-  delay(START_DELAY_MS);       // time to place the car at the start cell
+  // Remove overall brightness so only the color balance remains
+  float avg = (rs + gs + bs) / 3.0;
+  float rn = rs / avg;
+  float gn = gs / avg;
+  float bn = bs / avg;
+
+  float best = max(rn, max(gn, bn));
+  if (best < 1.10) return "Unclear";
+  if (best == rn) return "Red";
+  if (best == gn) return "Green";
+  return "Blue";
+}
+
+// Color label as a number for the nav board: 0 = too dark, 1 = red, 2 = green, 3 = blue, 4 = unclear
+uint8_t colorCode(const String &name) {
+  if (name == "Red") return 1;
+  if (name == "Green") return 2;
+  if (name == "Blue") return 3;
+  if (name == "Unclear") return 4;
+  return 0;
+}
+
+void sendColor(uint8_t code) {
+  uint8_t pkt[2] = {COLOR_PACKET_TAG, code};
+  esp_now_send(senderMAC, pkt, 2);
+}
+
+// Status line (once per second)
+void printStatus() {
+  Serial.print("Front: ");
+  Serial.print(sensDist[SENSOR_FRONT]);
+  Serial.print(frontBlocked ? " BLOCKED" : " ok");
+  Serial.print("  Left: ");
+  Serial.print(sensDist[SENSOR_LEFT]);
+  Serial.print(leftBlocked ? " BLOCKED" : " ok");
+  Serial.print("  Right: ");
+  Serial.print(sensDist[SENSOR_RIGHT]);
+  Serial.print(rightBlocked ? " BLOCKED" : " ok");
+
+  uint16_t a, r, g, b;
+  bool readOk = apds.readAmbientLight(a) &&
+                apds.readRedLight(r) &&
+                apds.readGreenLight(g) &&
+                apds.readBlueLight(b);
+  if (!readOk) {
+    Serial.println("  |  Color: read error");
+    return;
+  }
+
+  String name = classifyColor(r, g, b);
+  Serial.print("  |  Color: ");
+  Serial.print(name);
+  Serial.print("  R:");
+  Serial.print(r);
+  Serial.print("  G:");
+  Serial.print(g);
+  Serial.print("  B:");
+  Serial.println(b);
+  sendColor(colorCode(name));
+}
+
+// ---------- ESP-NOW receive from nav board ----------
+void onRecv(const esp_now_recv_info_t *info, const uint8_t *data, int len) {
+  // Reset game packet received from nav board
+  if (len == 1 && data[0] == RESET_GAME_TAG) {
+    resetRequested = true;
+    return;
+  }
+  if (len == 1 && data[0] == AUTO_START_TAG) {
+    Serial.println("Start packet received");   // debug: confirms the nav button packet arrived
+    autoRequested = true;        // loop() runs the maze after this callback returns
+    return;
+  }
+  if (len == 3 && data[0] == CODE_OK_TAG) {
+    timeTaken = data[1] | (data[2] << 8);
+    codeReceived = true;
+    return;
+  }
+  if (len != 1 || data[0] > CMD_RIGHT) return;
+  if (terrainStop || boostActive) return;    // red or blue action running
+
+  currentCmd = data[0];
+  lastRx = millis();
+}
+
+// ---------- Terrain ----------
+void startRedStop() {
+  terrainStop = true;
+  terrainStopStart = millis();
+  Serial.println("RED tile: stopping for 5 s");
+}
+
+void startBlueBoost() {
+  boostActive = true;
+  boostStart = millis();
+  Serial.println("BLUE tile: forward boost speed 180 for 1 s");
+}
+
+void updateTerrainTimers() {
+  unsigned long now = millis();
+  if (terrainStop && now - terrainStopStart >= RED_STOP_MS) terrainStop = false;
+  if (boostActive && now - boostStart >= BLUE_BOOST_MS) boostActive = false;
+}
+
+void checkTerrain() {
+  unsigned long now = millis();
+  if (now - lastColorCheck < COLOR_CHECK_MS) return;
+  lastColorCheck = now;
+
+  uint16_t a, r, g, b;
+  // reading from 4 channels: ambient, red, green, blue
+  bool readOk = apds.readAmbientLight(a) && apds.readRedLight(r) && apds.readGreenLight(g) && apds.readBlueLight(b);
+  if (!readOk) return;
+
+  String name = classifyColor(r, g, b);
+  if (name == "Red") {
+    if (currentTerrain != TERRAIN_RED) {
+      currentTerrain = TERRAIN_RED;
+      startRedStop();
+    }
+  } else if (name == "Blue") {
+    if (currentTerrain != TERRAIN_BLUE) {
+      currentTerrain = TERRAIN_BLUE;
+      startBlueBoost();
+    }
+  } else {
+    currentTerrain = TERRAIN_NONE;
+  }
+}
+
+// ---------- Setup and loop ----------
+void setup() {
+  Serial.begin(115200);
+  delay(2000);
+
+  // Load saved high score from flash
+  if (prefs.begin("maze", false)) {
+    highScore = prefs.getShort("highscore", 0);
+    Serial.print("Saved high score: ");
+    Serial.println(highScore);
+  } else {
+    Serial.println("High score storage unavailable");
+  }
+
+  pinMode(AIN1, OUTPUT);
+  pinMode(AIN2, OUTPUT);
+  pinMode(BIN1, OUTPUT);
+  pinMode(BIN2, OUTPUT);
+  pinMode(STBY, OUTPUT);
+  digitalWrite(STBY, HIGH);                 // TB6612FNG must be enabled
+  ledcAttach(PWMA, 20000, 8);
+  ledcAttach(PWMB, 20000, 8);
+  drive(0, 0);
+
   rgbLedWrite(RGB_LED_PIN, 0, 0, 0);
 
-  initMazeBoundaries();
-  exploreMaze();
-  printMap();
+  Wire.begin(SDA_PIN, SCL_PIN);
+  Wire.setClock(100000);
+  Wire.setTimeOut(20);                      // don't hang if a sensor stops responding
 
-  if (halted || !findShortestPath(GOAL_ROW, GOAL_COL)) {
-    stopMotors();
-    digitalWrite(STBY, LOW);
-    rgbLedWrite(RGB_LED_PIN, 255, 0, 0);
-  } else {
-    waitForReposition();
-    followShortestPath();
+  if (!initToFs()) {
+    Serial.println("One or more distance sensors missing. Blocking will be unreliable.");
   }
 
-  stopMotors();
-  digitalWrite(STBY, HIGH);    // hand control back to manual mode
+  rfidOk = initRfid();
+
+  if (apds.init()) {
+    Serial.println("APDS-9960 initialization complete");
+  } else {
+    Serial.println("Something went wrong during APDS-9960 init!");
+  }
+  if (apds.enableLightSensor(false)) {
+    Serial.println("Light sensor enabled");
+  } else {
+    Serial.println("Something went wrong during light sensor init!");
+  }
+  apds.setAmbientLightGain(AGAIN_16X);
+
+  // IMU on the same I2C bus as the ToF sensors (ICM-20948 at 0x68)
+  if (imu.begin_I2C(0x68, &Wire)) {
+    imuOk = true;
+    Serial.println("ICM-20948 ready");
+  } else {
+    Serial.println("ICM-20948 not found. Autonomous mode disabled.");
+  }
+
+  // Same Wi-Fi order as the slides (slide 35 macros)
+  WiFi.mode(ESPNOW_WIFI_MODE);
+  WiFi.setChannel(ESPNOW_WIFI_CHANNEL, WIFI_SECOND_CHAN_NONE);
+  WiFi.STA.begin();
+  while (!WiFi.STA.started()) {
+    delay(100);
+  }
+  Serial.print("Receiver MAC: ");
+  Serial.println(WiFi.macAddress());
+  Serial.print("ESP-NOW channel: ");
+  Serial.println(ESPNOW_WIFI_CHANNEL);
+
+  if (esp_now_init() != ESP_OK) {
+    Serial.println("ESP-NOW init failed");
+    while (true) delay(10);
+  }
+  esp_now_register_recv_cb(onRecv);
+
+  esp_now_peer_info_t sp = {};
+  memcpy(sp.peer_addr, senderMAC, 6);
+  sp.channel = ESPNOW_WIFI_CHANNEL;
+  sp.encrypt = false;
+  sp.ifidx = ESPNOW_WIFI_IF;
+  if (esp_now_add_peer(&sp) != ESP_OK) {
+    Serial.println("Failed to add sender peer. Check senderMAC.");
+  }
+
+  delay(1000);
+  calibrateWhite();                          // place white card in front of the sensor
+  Serial.println("Receiver ready. Score: 0");
+}
+
+void loop() {
+  // Reset requested by the nav board
+  if (resetRequested) {
+    resetRequested = false;
+    resetGame();
+    sendScore();
+    sendStats();
+    return;
+  }
+
+  // Nav button: run the autonomous maze once, then return to manual control.
+  if (autoRequested) {
+    autoRequested = false;
+    currentCmd = CMD_STOP;
+    Serial.println(imuOk ? "Auto run: IMU ok" : "Auto run: IMU missing, run will do nothing");   // debug
+    runAutonomous();
+    currentCmd = CMD_STOP;
+    return;
+  }
+
+  unsigned long now = millis();
+
+  if (Serial.available()) {
+    char c = Serial.read();
+    if (c == 'c') calibrateWhite();
+    if (c == 'z') resetGame();
+  }
+
+  // Stop if no input from nav board
+  if (now - lastRx > TIMEOUT_MS) currentCmd = CMD_STOP;
+
+  if (now - lastDistRead >= DIST_READ_MS) {
+    lastDistRead = now;
+    updateDistances();
+  }
+
+  updateTerrainTimers();
+  checkTerrain();
+  readRfid();
+
+  if (now - lastPrint >= PRINT_MS) {
+    lastPrint = now;
+    printStatus();
+  }
+
+  checkExitCode();
+  sendScore();
+  sendStats();
+  applyCommand(currentCmd);
+  delay(10);
 }
