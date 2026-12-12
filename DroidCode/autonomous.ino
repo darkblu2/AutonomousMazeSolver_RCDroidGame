@@ -1,3 +1,17 @@
+// Autonomous Navigation
+// Uses the sensors, motors and communication initialized in manual.ino.
+// DFS uses a stack to explore accessible tiles, detect walls and backtrack.
+// Dijkstra's algorithm uses a priority queue to find the shortest path
+// through confirmed open passages between visited tiles.
+// IMU and Time of Flight readings are used for alignment and heading correction.
+// Telemetry is transmitted wirelessly to the ESP32-C6 during testing.
+
+// Related Algorithm References:
+// DFS: https://cp-algorithms.com/graph/depth-first-search.html
+// Dijkstra: https://cp-algorithms.com/graph/dijkstra.html
+
+// Sensor libraries and ESP32 API references are listed in manual.ino.
+// AI assistance using ChatGPT and Claude is described in README.md.
 #include <stdarg.h>
 
 const uint8_t TELEM_BCAST[6] = {0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
