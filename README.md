@@ -183,7 +183,6 @@ We made several changes to the peripherals and system architecture throughout th
 | Two Time of Flight sensors in our initial parts list | Three VL53L0X sensors positioned at the front, left and right of the droid for wall detection, mapping and alignment. |
 | Two TCS34725 RGB sensors in our initial parts list | One APDS-9960 RGB sensor for terrain detection. |
 | Initial alignment techniques using ToF sensors | Added the ICM-20948 IMU during testing to estimate the heading and perform rotational corrections. |
-| Flood Fill considered for autonomous navigation | DFS for exploration and mapping, followed by Dijkstra's algorithm for shortest-path calculation. |
 
 Combining the functionalities of the original Player Controller and Exit Station allowed us to use the same LCD, Capacitive Touch Keypad and Speaker for gameplay and exit code entry. This also allowed us to use the ESP32-C6 separately to collect telemetry while testing the fully battery-powered droid without connecting it directly to a computer.
 
