@@ -173,14 +173,8 @@ Combining the functionalities of the original Player Controller and Exit Station
 - ESP32-S3 x2
 - ESP32-C6
 - MPR121 Capacitive Keypad
-<img width="250" height="250" alt="image" src="https://github.com/user-attachments/assets/3bf21612-0d6e-4ddf-a04d-ead1b802f6e1" />
-
-- Mini DC Motors (DG01D) x2 - https://www.sparkfun.com/hobby-gearmotor-140-rpm-pair.html
-<img width="250" height="250" alt="image" src="https://github.com/user-attachments/assets/695ae8ea-7cae-401b-bbf6-de37525caee8" />
-
-- Motor Driver TB6612FNG - https://www.sparkfun.com/sparkfun-motor-driver-dual-tb6612fng-1a.html
-<img width="250" height="250" alt="image" src="https://github.com/user-attachments/assets/d4f2b9da-2699-4225-b102-9febad31a8b8" />
-
+- [Mini DC Motors (DG01D) x2](https://www.sparkfun.com/hobby-gearmotor-140-rpm-pair.html)
+- [Motor Driver TB6612FNG](https://www.sparkfun.com/sparkfun-motor-driver-dual-tb6612fng-1a.html)
 - 5-Way Navigation Switch
 - Time of Flight Sensor VL53L0X x3 
 - APDS-9960 RGB Color Sensor x1
