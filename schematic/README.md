@@ -1,1 +1,1 @@
-Contains circuit diagram images built in KiCAD and schematic files.
+Contains circuit diagram images for the motor board that is connected to the battery powered RC car and for the nav board control station. The schematics were built in KiCAD and the folder contains images on those schematics along with the schematic files. The schematic file has a built-in a hierarchy which starts at the motor board circuit diagram and clicking the station square switches to the nav board control station circuit diagram.
