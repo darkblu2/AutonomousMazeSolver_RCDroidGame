@@ -1,8 +1,6 @@
 # StarWarsRCDroid_EscapeTheShip
 This is our final project for ECE4180 Embedded Systems Design.
 
-<img src="Images/droidsidepic.png" alt="RC Mouse Droid - Side View" width="450">
-
 ### Project Description
 
 Our project is a Star Wars-themed Maze game for people to play. A player plays as an RC Mouse Droid that attempts to escape the ship (navigate a maze) while collecting Gems and encountering different terrain (e.g. Icy floors/Burning floors), represented by Blue and Red respectively, detected by an RGB sensor. These terrain conditions affect the movement of the droid, providing a penalty or advantage depending on the path they take to the exit. Bumping into walls will incur a penalty to their score. 
@@ -29,7 +27,10 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 
 ### Maze
 
-<img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" width="315" height="315">
+<p align="center">
+  <img src="Images/droidsidepic.png" alt="RC Mouse Droid" width="315">
+  <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" width="315">
+</p>
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
 
