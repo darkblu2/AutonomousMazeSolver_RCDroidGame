@@ -28,8 +28,9 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 ### Maze
 
 <p align="center">
-  <img src="Images/droidsidepic.png" alt="RC Mouse Droid" width="315">
-  <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" width="315">
+  <img src="Images/droidsidepic.png" alt="RC Mouse Droid" height="315">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" height="315">
 </p>
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
