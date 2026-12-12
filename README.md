@@ -23,7 +23,6 @@ This is our final project for ECE4180 Embedded Systems Design.
 - [Issues with the Project](#issues-with-the-project)
   - [Motor Calibration and Movement](#motor-calibration-and-movement)
   - [Heading Estimation and Correction](#heading-estimation-and-correction)
-  - [Autonomous Navigation](#autonomous-navigation-1)
   - [Debugging](#debugging)
 - [Differences from Similar Projects](#differences-from-similar-projects)
 - [Future Improvements](#future-improvements)
@@ -74,7 +73,7 @@ The objective is to collect the Gems and successfully navigate the maze and exit
 
 ## Peripherals
 
-Our project consists of two ESP32-S3s and one ESP32-C6. The two ESP32-S3s are used for the RC Mouse Droid and the Player Controller, which also incorporates the Exit Station functionalities. The ESP32-C6 is used for telemetry, debugging and testing.
+Our project consists of two ESP32-S3s and one ESP32-C6. The two ESP32-S3s are used for the RC Mouse Droid and the Player Controller, which also has Exit Station functionalities. The ESP32-C6 is used for telemetry, debugging and testing.
 
 ### ESP32-S3 (1) - RC Mouse Droid
 
@@ -107,7 +106,7 @@ Responsible for user inputs, wireless movement commands, game information, sound
 
 ### ESP32-C6 - Telemetry, Debugging and Testing
 
-Used exclusively during testing and is not required for gameplay.
+Used exclusively for testing.
 
 | Component | Interface | Description |
 | --- | --- | --- |
@@ -116,19 +115,13 @@ Used exclusively during testing and is not required for gameplay.
 
 ## Wireless Communication - ESP-NOW
 
-ESP-NOW is used for wireless communication between the two ESP32-S3s without requiring an external Wi-Fi router. It was also used to transmit telemetry to the ESP32-C6 during testing.
-
 | Sender | Receiver | Information |
 | --- | --- | --- |
 | Player Controller (ESP32-S3) | RC Mouse Droid (ESP32-S3) | Movement commands, Autonomous start and reset commands, correct exit code confirmation and elapsed game time |
 | RC Mouse Droid (ESP32-S3) | Player Controller (ESP32-S3) | Distance readings, terrain, scores, Gems collected, collisions and exit status |
 | RC Mouse Droid (ESP32-S3) | Telemetry Receiver (ESP32-C6) | Debugging and navigation telemetry during testing |
 
-The Player Controller also hosts a Wi-Fi Access Point for the website.
-
 ## Autonomous Navigation
-
-The autonomous navigation of the droid is divided into two main stages.
 
 ### Depth-First Search (DFS)
 
@@ -166,8 +159,6 @@ This mode is intended to show the player the shortest path they could have taken
 
 ## Summary of Changes from the Project Proposal
 
-We made several changes to the peripherals and system architecture throughout the development of our project based on the functionalities we needed and the issues we encountered during testing.
-
 | Project Proposal | Final implementation |
 | --- | --- |
 | Separate ESP32-S3 Player Controller and ESP32-C6 Exit Station | Combined the Player Controller and exit code entry functionalities on one ESP32-S3. The ESP32-C6 was repurposed for wireless telemetry and debugging. |
@@ -175,8 +166,6 @@ We made several changes to the peripherals and system architecture throughout th
 | Two Time of Flight sensors in our initial parts list | Three VL53L0X sensors positioned at the front, left and right of the droid for wall detection, mapping and alignment. |
 | Two TCS34725 RGB sensors in our initial parts list | One APDS-9960 RGB sensor for terrain detection. |
 | Initial alignment techniques using ToF sensors | Added the ICM-20948 IMU during testing to estimate the heading and perform rotational corrections. |
-
-Combining the functionalities of the original Player Controller and Exit Station allowed us to use the same LCD, Capacitive Touch Keypad and Speaker for gameplay and exit code entry. This also allowed us to use the ESP32-C6 separately to collect telemetry while testing the fully battery-powered droid without connecting it directly to a computer.
 
 ## Issues with the Project
 
@@ -186,17 +175,11 @@ One of the main issues we encountered was getting the droid to consistently move
 
 Since the DC motors do not have encoders, we had to experimentally determine the PWM values and movement durations. As our droid was fully battery powered, the batteries would periodically drain, affecting its movement and requiring us to recalibrate the PWM values or replace the batteries and recalibrate.
 
-Additionally, immediately stopping the motors caused the droid to overshoot in one direction while traversing in a straight line, affecting its alignment. We implemented PWM ramping when stopping the motors to reduce this effect, although it did not completely eliminate the issue.
+Additionally, immediately stopping the motors or driving at high speeds caused the droid to overshoot in one direction while traversing in a straight line, affecting its alignment which at times became a compounded error causing the droid to crash into the walls of the maze. We implemented PWM ramping when stopping the motors to reduce this effect.
 
 ### Heading Estimation and Correction
 
-We initially used the Time of Flight sensors alone to assist in correcting the alignment of the droid. However, the individual sensors gave different readings at the same physical distance, making it difficult to estimate our heading and map the walls consistently. We used a dead end of the maze to calibrate the sensors. We later added an IMU, integrating angular velocity readings over time to estimate the heading of the droid, and implemented gyroscope bias calibration and heading correction using small rotational pulses.
-
-However, following collisions, the estimated angular deviation was sometimes significantly greater than the actual physical deviation. For example, during one test, the telemetry indicated a deviation of approximately 40 degrees, while the observed physical deviation was approximately 10 degrees. We experimented with different pulse durations, correction gains and settling times to reduce overcorrection.
-
-### Autonomous Navigation
-
-The accuracy of DFS mapping and shortest-path traversal depended on the droid consistently reaching the intended tile and orientation. Small errors accumulated over multiple movements, and correcting its heading did not necessarily correct its physical position within a tile. As a result, complete autonomous traversal was not consistently successful during testing.
+We initially used the Time of Flight sensors alone to assist in correcting the alignment of the droid. However, the individual sensors gave different readings at the same physical distance, making it difficult to estimate our heading and map the walls consistently. We used a dead end of the maze to calibrate the sensors. We later added an IMU, integrating angular velocity readings over time to estimate the heading of the droid, and implemented gyroscope bias calibration and heading correction using small rotational pulses. Following collisions, the estimated angular deviation was sometimes significantly greater than the actual physical deviation. We experimented with different pulse durations, correction gains and settling times to reduce overcorrection.
 
 ### Debugging
 
@@ -212,7 +195,7 @@ Given more time and resources, we would use distance sensors with more consisten
 
 We would also implement multithreading by utilizing both cores of the ESP32-S3 to allow concurrent sensor sampling, motor control and wireless communication, improving the responsiveness of the system.
 
-We would incorporate real-time maze visualization on the website, allowing the player to observe the detected walls, explored tiles and position of the droid as it maps the maze. Beyond gameplay, this system could be adapted for real-world safety applications, such as remotely exploring hazardous or inaccessible environments, detecting obstacles and mapping unfamiliar surroundings without requiring human presence.
+We would incorporate real-time maze visualization on the website, allowing the player to observe the detected walls, explored tiles and position of the droid as it maps the maze. This system could be adapted for real-world safety applications, such as remotely exploring hazardous or inaccessible environments, detecting obstacles and mapping unfamiliar surroundings without requiring human presence.
 
 Finally, we would make Autonomous navigation faster by reducing unnecessary stops, optimizing sensor sampling and heading corrections, implementing more efficient 180-degree turns and allowing continuous movement through consecutive tiles. We would also incorporate terrain and turning costs into Dijkstra's algorithm to determine the fastest path rather than just the shortest path.
 
