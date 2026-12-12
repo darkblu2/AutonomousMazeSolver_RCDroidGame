@@ -4,36 +4,21 @@ This is our final project for ECE4180 Embedded Systems Design.
 
 ## Table of Contents
 
-- [Project Description](#project-description)
-  - [Maze](#maze)
-  - [Scoring](#scoring)
-  
-- [Peripherals](#peripherals)
-  - [ESP32-S3 (1) - RC Mouse Droid](#esp32-s3-1---rc-mouse-droid)
-  - [ESP32-S3 (2) - Player Controller](#esp32-s3-2---player-controller)
-  - [ESP32-C6 - Telemetry, Debugging and Testing](#esp32-c6---telemetry-debugging-and-testing)
-- [Wireless Communication - ESP-NOW](#wireless-communication---esp-now)
-- [Autonomous Navigation](#autonomous-navigation)
-  - [Depth-First Search (DFS)](#depth-first-search-dfs)
-  - [Dijkstra's Algorithm](#dijkstras-algorithm)
+**[Project Description](#project-description)**
 
-- [Code Organization](#code-organization)
+[Maze](#maze) · [Scoring](#scoring)
 
-- [Summary of Changes from the Project Proposal](#summary-of-changes-from-the-project-proposal)
-- [Issues with the Project](#issues-with-the-project)
-  - [Motor Calibration and Movement](#motor-calibration-and-movement)
-  - [Heading Estimation and Correction](#heading-estimation-and-correction)
-  - [Debugging](#debugging)
-- [Differences from Similar Projects](#differences-from-similar-projects)
-- [Future Improvements](#future-improvements)
+**[Peripherals and Features](#peripherals-and-features)**
 
-- [Parts List](#parts-list)
-  - [3D Print Files](#3d-print-files)
-- [References](#references)
-  - [Hardware and Arduino Libraries](#hardware-and-arduino-libraries)
-  - [ESP32 Communication and Peripheral Documentation](#esp32-communication-and-peripheral-documentation)
-  - [Maze, Algorithms and Telemetry](#maze-algorithms-and-telemetry)
-- [Use of AI](#use-of-ai)
+[Wireless Communication](#wireless-communication---esp-now) · [Autonomous Navigation](#autonomous-navigation) · [Code Organization](#code-organization)
+
+**Project Development**
+
+[Changes from Proposal](#summary-of-changes-from-the-project-proposal) · [Issues with the Project](#issues-with-the-project) · [Differences from Similar Projects](#differences-from-similar-projects) · [Future Improvements](#future-improvements)
+
+**Parts & References**
+
+[Parts List](#parts-list) · [3D Print Files](#3d-print-files) · [References](#references) · [Use of AI](#use-of-ai)
 
 ## Project Description
 
@@ -57,8 +42,6 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
 
-The objective is to collect the Gems and successfully navigate the maze and exit by entering the correct exit code.
-
 ### Scoring
 
 | Event | Points |
@@ -71,7 +54,7 @@ The objective is to collect the Gems and successfully navigate the maze and exit
 | `90 s <= TIME TAKEN < 135 s` | +200 |
 | `135 s <= TIME TAKEN < 180 s` | +100 |
 
-## Peripherals
+## Peripherals and Features
 
 Our project consists of two ESP32-S3s and one ESP32-C6. The two ESP32-S3s are used for the RC Mouse Droid and the Player Controller, which also has Exit Station functionalities. The ESP32-C6 is used for telemetry, debugging and testing.
 
@@ -84,10 +67,14 @@ Responsible for motor control, sensor readings, Gem and terrain detection, scori
 | **Time of Flight Sensors (VL53L0X) x3** | I2C | Measures distances to the front, left and right walls for collision detection, alignment and DFS maze mapping. |
 | **IMU (ICM-20948)** | I2C | Integrates bias-corrected angular velocity readings to estimate heading and perform rotational corrections. |
 | **RGB Color Sensor (APDS-9960)** | I2C | Detects Icy (Blue) and Burning (Red) terrain. In Manual mode, Blue triggers a 1s speed boost and Red stops the droid for 5s. |
-| **RFID Reader (MFRC522) and RFID Tags** | SPI | Reads RFID tag UIDs to identify Gems, prevent duplicate collection, reveal exit code digits and detect the exit. |
-| **DC Motors (DG01D) x2** | GPIO and PWM through motor driver | Implements drive for movement, rotations and heading corrections using experimentally calibrated speeds and durations. |
-| **Motor Driver (TB6612FNG)** | GPIO and PWM | Independently controls the direction and speed of both motors. PWM ramping is used to reduce sudden movements when stopping. |
-| **Non-Volatile Storage (NVS)** | Flash memory | Stores the high score and retains it across resets and power cycles. |
+| **RFID Reader (MFRC522) and RFID Tags** | SPI (reader) | Reads RFID tag UIDs for Gem collection and exit detection. Four Gem tags and one exit tag are used in the game. |
+| **[DC Motors (DG01D) x2](https://www.sparkfun.com/hobby-gearmotor-140-rpm-pair.html)** | Through motor driver | Provides movement, rotations and heading corrections using experimentally calibrated speeds and durations. |
+| **[Motor Driver (TB6612FNG)](https://www.sparkfun.com/sparkfun-motor-driver-dual-tb6612fng-1a.html)** | GPIO and PWM | Independently controls the direction and speed of both motors. PWM ramping is used to reduce sudden movements when stopping. |
+
+**Other Features**
+
+- **Non-Volatile Storage (NVS):** Stores the high score in flash memory and retains it across resets and power cycles.
+- **RFID Gem collection:** During development, we also wrote a digit of the 4-digit exit code and its position to the Non-Volatile Memory of the RFID tags. In the integrated game, the UID of each tag is read to identify the Gem and determine whether it has already been collected. The controller uses the corresponding Gem index to reveal a digit of the exit code.
 
 ### ESP32-S3 (2) - Player Controller
 
@@ -100,18 +87,18 @@ Responsible for user inputs, wireless movement commands, game information, sound
 | **LCD Screen (240 x 240 ST7789 TFT)** | SPI | Displays the current score, high score, elapsed time, game status and exit code validation. |
 | **Buzzer/Speaker** | PWM | Generates droid sounds and game event feedback using different PWM frequencies. |
 | **Potentiometer** | ADC | Maps analog voltage readings to PWM duty cycle to adjust the volume of the Speaker. |
-| **RGB LED** | Onboard RGB LED | Indicates gameplay (Green), collisions (Red), Burning terrain (Orange), Icy terrain (Blue) and successful escape (Flashing Green). |
-| **Capacitive Touch Keypad (MPR121)** | I2C | Detects capacitive touch inputs for exit code entry. The controller validates the code and sends confirmation and elapsed time to the droid. |
-| **Wi-Fi Access Point and Website** | Wi-Fi | Allows the player to send timed movement commands and view Gems collected, elapsed time, revealed exit code digits and scores. |
+| **RGB LED** | Onboard | Indicates gameplay (Green), collisions (Red), Burning terrain (Orange), Icy terrain (Blue) and successful escape (Flashing Green). |
+| **Capacitive Touch Keypad (MPR121)** | I2C | Detects capacitive touch inputs for exit code entry. |
+
+**Other Features**
+
+- **Wi-Fi Access Point and Website:** Allows the player to send timed movement commands and view Gems collected, elapsed time, revealed exit code digits and scores.
 
 ### ESP32-C6 - Telemetry, Debugging and Testing
 
-Used exclusively for testing.
+Used exclusively for testing. The ESP32-C6 receives wireless telemetry from the fully battery-powered droid via ESP-NOW and prints it to the Serial Monitor on a computer.
 
-| Component | Interface | Description |
-| --- | --- | --- |
-| **ESP32-C6** | ESP-NOW and USB Serial | Receives wireless telemetry from the fully battery-powered droid and prints it to the Serial Monitor on a computer. |
-| **Python Logging Script** | USB Serial (pySerial) | Records timestamped sensor readings, navigation decisions, collisions and heading corrections for debugging and evaluating calibration techniques. |
+**Python Logging Script:** Uses USB Serial (pySerial) to record timestamped sensor readings, navigation decisions, collisions and heading corrections.
 
 ## Wireless Communication - ESP-NOW
 
@@ -122,6 +109,8 @@ Used exclusively for testing.
 | RC Mouse Droid (ESP32-S3) | Telemetry Receiver (ESP32-C6) | Debugging and navigation telemetry during testing |
 
 ## Autonomous Navigation
+
+The Autonomous mode is designed to map different configurations of the 5 x 5 grid without requiring a predefined wall map. Its ability to find and traverse the shortest path depends on the accuracy of the mapping and physical movement of the droid.
 
 ### Depth-First Search (DFS)
 
@@ -142,8 +131,6 @@ DFS uses a stack to explore accessible tiles, map the maze and backtrack from de
 Following exploration, Dijkstra's algorithm uses a priority queue to determine the shortest path from the starting tile to the exit through confirmed open passages between visited tiles. Each edge has a cost of one, minimizing the number of tiles traversed within the mapped portion of the maze.
 
 The droid waits for 20 seconds to allow us to physically reposition it at the starting tile, after which it attempts to traverse only the tiles required by the shortest path.
-
-This mode is intended to show the player the shortest path they could have taken based on the mapped maze.
 
 ## Code Organization
 
@@ -181,10 +168,6 @@ Additionally, immediately stopping the motors or driving at high speeds caused t
 
 We initially used the Time of Flight sensors alone to assist in correcting the alignment of the droid. However, the individual sensors gave different readings at the same physical distance, making it difficult to estimate our heading and map the walls consistently. We used a dead end of the maze to calibrate the sensors. We later added an IMU, integrating angular velocity readings over time to estimate the heading of the droid, and implemented gyroscope bias calibration and heading correction using small rotational pulses. Following collisions, the estimated angular deviation was sometimes significantly greater than the actual physical deviation. We experimented with different pulse durations, correction gains and settling times to reduce overcorrection.
 
-### Debugging
-
-To assist with debugging, we transmitted telemetry wirelessly to the ESP32-C6 and used Python scripts to collect timestamped sensor readings, navigation decisions, collisions and heading corrections. This allowed us to compare the behavior reported by the software with the physical movement of the droid and iteratively evaluate different calibration techniques.
-
 ## Differences from Similar Projects
 
 Our project is similar to traditional Micromouse projects, which involve autonomously navigating and mapping a maze to determine the shortest path to a destination. However, unlike traditional maze-solving robots, our droid incorporates manual navigation through a physical controller or website, RFID Gem collection, terrain-dependent movement, collision penalties, a scoring system with persistent high scores and exit code validation. Autonomous mode serves as a "cheat code" that demonstrates the shortest path the player could have taken based on the mapped maze.
@@ -200,6 +183,11 @@ We would incorporate real-time maze visualization on the website, allowing the p
 Finally, we would make Autonomous navigation faster by reducing unnecessary stops, optimizing sensor sampling and heading corrections, implementing more efficient 180-degree turns and allowing continuous movement through consecutive tiles. We would also incorporate terrain and turning costs into Dijkstra's algorithm to determine the fastest path rather than just the shortest path.
 
 ## Parts List
+
+The peripheral descriptions and interfaces are listed under [Peripherals and Features](#peripherals-and-features).
+
+<details>
+<summary>Full Parts List</summary>
 
 - ESP32-S3 x2
 - ESP32-C6
@@ -218,6 +206,8 @@ Finally, we would make Autonomous navigation faster by reducing unnecessary stop
 - MFRC522 (RC522) RFID Reader
 - RFID Tags (four Gem tags and one exit tag used in the game)
 - Batteries, wheels, chassis, breadboards and jumper wires
+
+</details>
 
 ### 3D Print Files
 
