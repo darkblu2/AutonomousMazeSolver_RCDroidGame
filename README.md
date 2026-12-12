@@ -20,13 +20,14 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 | [ControllerCode/sender.ino](ControllerCode/sender.ino) | Player Controller code, including the Nav switch, website, LCD, keypad, sound and wireless communication. |
 | [DroidCode/manual.ino](DroidCode/manual.ino) | Main RC Mouse Droid code, including sensor readings, motor control, scoring and Manual mode. |
 | [DroidCode/autonomous.ino](DroidCode/autonomous.ino) | Autonomous navigation, DFS mapping, Dijkstra's algorithm and heading correction. |
-| [Testing/c6python.ino](Testing/c6python.ino) | ESP32-C6 wireless telemetry receiver used during testing. |
-| [Testing/collect.py](Testing/collect.py) | Python script used to collect timestamped telemetry for debugging and calibration. |
-| Testing | Earlier versions of the code, individual peripheral tests, calibration data and telemetry logs. |
+| [TelemetryTesting/c6python.ino](TelemetryTesting/c6python.ino) | ESP32-C6 wireless telemetry receiver used during testing. |
+| [TelemetryTesting/collect.py](TelemetryTesting/collect.py) | Python script used to collect timestamped telemetry for debugging and calibration. |
+| [TelemetryTesting](TelemetryTesting) | Individual peripheral testing and telemetry programs. |
+| [Testing](Testing) | Earlier versions of the code, experimental calibration techniques, sensor data and telemetry logs. |
 
 The manual.ino and autonomous.ino files are used together as two tabs of the same Arduino sketch on the ESP32-S3 of the droid. The sender.ino file is uploaded separately to the ESP32-S3 of the Player Controller.
 
-The ESP32-C6 telemetry receiver is optional and is used exclusively for testing. The remaining files in the Testing folder represent different stages of development and are not intended to be compiled together.
+The ESP32-C6 telemetry receiver is used exclusively for testing. The remaining testing files represent different stages of development and are not intended to be compiled together.
 
 ### Scoring
 
@@ -80,7 +81,7 @@ Responsible for user inputs, wireless movement commands, game information, sound
 | Pushbutton | GPIO interrupt | Detects press duration. A short press initiates Autonomous mode and a long press resets the game. |
 | LCD Screen (240 x 240 ST7789 TFT) | SPI | Displays the current score, high score, elapsed time, game status and exit code validation. |
 | Buzzer/Speaker | PWM | Generates droid sounds and game event feedback using different PWM frequencies. |
-| Potentiometer | ADC | Uses analog voltage readings to PWM duty cycle to adjust the volume of the Speaker. |
+| Potentiometer | ADC | Maps analog voltage readings to PWM duty cycle to adjust the volume of the Speaker. |
 | RGB LED | Onboard RGB LED | Indicates gameplay (Green), collisions (Red), Burning terrain (Orange), Icy terrain (Blue) and successful escape (Flashing Green). |
 | Capacitive Touch Keypad (MPR121) | I2C | Detects capacitive touch inputs for exit code entry. The controller validates the code and sends confirmation and elapsed time to the droid. |
 | Wi-Fi Access Point and Website | Wi-Fi | Allows the player to send timed movement commands and view Gems collected, elapsed time, revealed exit code digits and scores. |
@@ -107,6 +108,7 @@ ESP-NOW is used for wireless communication between the two ESP32-S3s without req
 The Player Controller also hosts a Wi-Fi Access Point for the website.
 
 ### Autonomous Navigation
+### Autonomous Navigation
 
 The autonomous navigation of the droid is divided into two main stages.
 
@@ -128,21 +130,9 @@ DFS uses a stack to explore accessible tiles, map the maze and backtrack from de
 
 Following exploration, Dijkstra's algorithm uses a priority queue to determine the shortest path from the starting tile to the exit through confirmed open passages between visited tiles. Each edge has a cost of one, minimizing the number of tiles traversed within the mapped portion of the maze.
 
-The droid waits for approximately 20 seconds to allow us to physically reposition it at the starting tile, after which it attempts to traverse only the tiles required by the shortest path.
+The droid waits for 20 seconds to allow us to physically reposition it at the starting tile, after which it attempts to traverse only the tiles required by the shortest path.
 
 This mode is intended to show the player the shortest path they could have taken based on the mapped maze.
-
-The droid uses the three Time of Flight sensors to detect surrounding walls and determine which neighboring tiles are accessible. DFS is used to explore these tiles and construct a representation of the maze based on the sensor readings.
-
-The droid also uses the IMU to estimate its heading and perform corrections when it deviates from its intended orientation.
-
-#### Dijkstra's Algorithm
-
-Once the maze has been mapped, Dijkstra's algorithm is used to determine the shortest path from the starting tile to the exit based on the information collected during DFS.
-
-The droid waits for approximately 20 seconds to allow us to physically reposition it at the starting tile, after which it attempts to traverse only the tiles required by the shortest path.
-
-This mode is intended to show the player the shortest path they could have taken to escape the ship.
 
 ### Issues with the Project
 
@@ -180,7 +170,7 @@ Finally, we would make Autonomous navigation faster by reducing unnecessary stop
 
 ### Differences from Similar Projects
 
-Our project is similar to traditional Micromouse projects, which involve autonomously navigating and mapping a maze to determine the shortest path to a destination. However, our project unlike traditional maze-solving robots, our droid incorporates RFID Gem collection, terrain-dependent movement, collision penalties, a scoring system with persistent high scores and exit code validation. Autonomous mode serves as a "cheat code" that demonstrates the shortest path the player could have taken based on the mapped maze.
+Our project is similar to traditional Micromouse projects, which involve autonomously navigating and mapping a maze to determine the shortest path to a destination. However, unlike traditional maze-solving robots, our droid incorporates manual navigation through a physical controller or website, RFID Gem collection, terrain-dependent movement, collision penalties, a scoring system with persistent high scores and exit code validation. Autonomous mode serves as a "cheat code" that demonstrates the shortest path the player could have taken based on the mapped maze.
 
 ### Summary of Changes from the Project Proposal
 
