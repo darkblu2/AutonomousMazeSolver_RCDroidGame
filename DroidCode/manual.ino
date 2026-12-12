@@ -1,6 +1,22 @@
-// RECEIVER: ESP32-S3 motor board (TB6612FNG) + 3x VL53L0X + APDS-9960 color + RC522 RFID + ICM-20948 + ESP-NOW from nav board
-// Main tab. Manual mode runs in loop(). A start packet from the nav board runs the autonomous maze
-// (autonomous.ino, same folder) once, then manual control resumes.
+// ESP32-S3 RC Mouse Droid
+// Handles motor control, sensor readings, Manual mode, Gem collection,
+// terrain effects, scoring and communication with the Player Controller.
+// autonomous.ino is included as a separate tab in the same Arduino sketch.
+
+// Libraries and API References:
+// VL53L0X: https://github.com/adafruit/Adafruit_VL53L0X
+// ICM-20948: https://github.com/adafruit/Adafruit_ICM20X
+// APDS-9960: https://github.com/sparkfun/SparkFun_APDS-9960_Sensor_Arduino_Library
+// MFRC522: https://github.com/miguelbalboa/rfid
+// TB6612FNG: https://learn.sparkfun.com/tutorials/tb6612fng-hookup-guide
+// NVS: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/preferences.html
+// ESP-NOW: https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/network/esp_now.html
+// PWM: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html
+// I2C: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/i2c.html
+// SPI: https://docs.espressif.com/projects/arduino-esp32/en/latest/libraries/spi.html
+
+// ESP-NOW configuration also follows ECE 4180 course slides (Slide 35).
+// AI assistance using ChatGPT and Claude is described in README.md.
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
