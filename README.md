@@ -13,6 +13,21 @@ The high scores are saved in Non-Volatile Memory on the droid. During developmen
 
 The player must collect all four Gems before detecting the exit RFID tag, and then enter the correct exit code using the Capacitive Touch Keypad on the Player Controller. The controller checks the entered code and sends confirmation and the elapsed time to the droid, which determines whether the requirements for awarding the exit bonus have been met.
 
+### Code Organization
+
+| File | Description |
+| --- | --- |
+| [ControllerCode/sender.ino](ControllerCode/sender.ino) | Player Controller code, including the Nav switch, website, LCD, keypad, sound and wireless communication. |
+| [DroidCode/manual.ino](DroidCode/manual.ino) | Main RC Mouse Droid code, including sensor readings, motor control, scoring and Manual mode. |
+| [DroidCode/autonomous.ino](DroidCode/autonomous.ino) | Autonomous navigation, DFS mapping, Dijkstra's algorithm and heading correction. |
+| [Testing/c6python.ino](Testing/c6python.ino) | ESP32-C6 wireless telemetry receiver used during testing. |
+| [Testing/collect.py](Testing/collect.py) | Python script used to collect timestamped telemetry for debugging and calibration. |
+| Testing | Earlier versions of the code, individual peripheral tests, calibration data and telemetry logs. |
+
+The manual.ino and autonomous.ino files are used together as two tabs of the same Arduino sketch on the ESP32-S3 of the droid. The sender.ino file is uploaded separately to the ESP32-S3 of the Player Controller.
+
+The ESP32-C6 telemetry receiver is optional and is used exclusively for testing. The remaining files in the Testing folder represent different stages of development and are not intended to be compiled together.
+
 ### Scoring
 
 | Event | Points |
@@ -49,7 +64,7 @@ Responsible for motor control, sensor readings, Gem and terrain detection, scori
 | --- | --- | --- |
 | Time of Flight Sensors (VL53L0X) x3 | I2C | Measures distances to the front, left and right walls for collision detection, alignment and DFS maze mapping. |
 | IMU (ICM-20948) | I2C | Integrates bias-corrected angular velocity readings to estimate heading and perform rotational corrections. |
-| RGB Color Sensor (APDS-9960) | I2C | Detects Icy (Blue) and Burning (Red) terrain. In Manual mode, Blue triggers a 2s speed boost and Red stops the droid for 5s. |
+| RGB Color Sensor (APDS-9960) | I2C | Detects Icy (Blue) and Burning (Red) terrain. In Manual mode, Blue triggers a 1s speed boost and Red stops the droid for 5s. |
 | RFID Reader (MFRC522) and RFID Tags | SPI | Reads RFID tag UIDs to identify Gems, prevent duplicate collection, reveal exit code digits and detect the exit. |
 | DC Motors (DG01D) x2 | GPIO and PWM through motor driver | Implements drive for movement, rotations and heading corrections using experimentally calibrated speeds and durations. |
 | Motor Driver (TB6612FNG) | GPIO and PWM | Independently controls the direction and speed of both motors. PWM ramping is used to reduce sudden movements when stopping. |
@@ -97,15 +112,25 @@ The autonomous navigation of the droid is divided into two main stages.
 
 #### Depth-First Search (DFS)
 
-The maze is represented as a 5 x 5 grid, where each tile stores information regarding:
+The maze is represented as a 5 x 5 grid, with arrays storing information regarding:
 
-- Row and column of the tile.
-- Presence or absence of walls in each direction.
-- Terrain type.
-- Whether the tile has been explored.
-- Whether a Gem is present.
+- Presence of walls in each direction.
+- Confirmed open passages between tiles.
+- Whether a tile has been visited.
 
-Initially, information regarding the walls and terrain of the maze is unknown to the droid.
+The droid also tracks its estimated row, column and heading.
+
+Initially, information regarding the internal walls of the maze is unknown to the droid. The droid uses the three Time of Flight sensors to detect surrounding walls and determine which neighboring tiles are accessible.
+
+DFS uses a stack to explore accessible tiles, map the maze and backtrack from dead ends until the goal tile is reached. The droid also uses the IMU to estimate its heading and perform corrections when it deviates from its intended orientation.
+
+#### Dijkstra's Algorithm
+
+Following exploration, Dijkstra's algorithm uses a priority queue to determine the shortest path from the starting tile to the exit through confirmed open passages between visited tiles. Each edge has a cost of one, minimizing the number of tiles traversed within the mapped portion of the maze.
+
+The droid waits for approximately 20 seconds to allow us to physically reposition it at the starting tile, after which it attempts to traverse only the tiles required by the shortest path.
+
+This mode is intended to show the player the shortest path they could have taken based on the mapped maze.
 
 The droid uses the three Time of Flight sensors to detect surrounding walls and determine which neighboring tiles are accessible. DFS is used to explore these tiles and construct a representation of the maze based on the sensor readings.
 
@@ -209,6 +234,8 @@ Combining the functionalities of the original Player Controller and Exit Station
 - [Adafruit MPR121 Capacitive Touch Sensor Library](https://github.com/adafruit/Adafruit_MPR121)
 - [Adafruit ST7735 and ST7789 Display Library](https://github.com/adafruit/Adafruit-ST7735-Library)
 - [Adafruit GFX Graphics Library](https://github.com/adafruit/Adafruit-GFX-Library)
+- [SparkFun TB6612FNG Arduino Library](https://github.com/sparkfun/SparkFun_TB6612FNG_Arduino_Library)
+- [HC-SR04 Arduino Library](https://github.com/d03n3rfr1tz3/HC-SR04)
 
 #### ESP32 Communication and Peripheral Documentation
 
@@ -216,7 +243,7 @@ Combining the functionalities of the original Player Controller and Exit Station
 - [Arduino-ESP32 Wi-Fi API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/wifi.html)
 - [Arduino-ESP32 GPIO and Interrupts](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/gpio.html)
 - [Arduino-ESP32 I2C](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/i2c.html)
-- [Arduino-ESP32 SPI](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/spi.html)
+- [Arduino-ESP32 SPI](https://docs.espressif.com/projects/arduino-esp32/en/latest/libraries/spi.html)
 - [Arduino-ESP32 LEDC (PWM)](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html)
 - [Arduino-ESP32 ADC](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html)
 - [Arduino-ESP32 Preferences (Non-Volatile Storage)](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/preferences.html)
