@@ -143,9 +143,13 @@ To assist with debugging, we transmitted telemetry wirelessly to the ESP32-C6 an
 
 ### Future Improvements
 
-Given more time and resources, we would incorporate wheel encoders and closed-loop motor control to obtain more consistent movement without having to repeatedly calibrate PWM values as the batteries drain. We would also combine encoder, IMU and Time of Flight measurements to improve our estimates of both the position and heading of the droid and its ability to recover after collisions.
+Given more time and resources, we would use distance sensors with more consistent and accurate readings, wheels with better traction and DC motors with built-in encoders to improve movement accuracy and reduce the need for repeated calibration.
 
-We would further improve Autonomous mode to allow the droid to return to the starting tile without manual repositioning and account for terrain and turning costs when finding the fastest path rather than just the shortest path. We would also improve sensor mounts and wiring, and incorporate additional maze configurations, difficulty levels and game features.
+We would also implement multithreading by utilizing both cores of the ESP32-S3 to allow concurrent sensor sampling, motor control and wireless communication, improving the responsiveness of the system.
+
+We would incorporate real-time maze visualization on the website, allowing the player to observe the detected walls, explored tiles and position of the droid as it maps the maze. Beyond gameplay, this system could be adapted for real-world safety applications, such as remotely exploring hazardous or inaccessible environments, detecting obstacles and mapping unfamiliar surroundings without requiring human presence.
+
+Finally, we would make Autonomous navigation faster by reducing unnecessary stops, optimizing sensor sampling and heading corrections, implementing more efficient 180-degree turns and allowing continuous movement through consecutive tiles. We would also incorporate terrain and turning costs into Dijkstra's algorithm to determine the fastest path rather than just the shortest path.
 
 ### Summary of Changes from the Project Proposal
 
