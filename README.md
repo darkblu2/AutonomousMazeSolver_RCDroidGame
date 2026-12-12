@@ -6,19 +6,19 @@ This is our final project for ECE4180 Embedded Systems Design.
 
 **[Project Description](#project-description)**
 
-[Maze](#maze) · [Scoring](#scoring)
+- [Maze](#maze) · [Scoring](#scoring)
 
 **[Peripherals and Features](#peripherals-and-features)**
 
-[Wireless Communication](#wireless-communication---esp-now) · [Autonomous Navigation](#autonomous-navigation) · [Code Organization](#code-organization)
+- [Wireless Communication](#wireless-communication---esp-now) · [Autonomous Navigation](#autonomous-navigation) · [Code Organization](#code-organization)
 
 **Project Development**
 
-[Changes from Proposal](#summary-of-changes-from-the-project-proposal) · [Issues with the Project](#issues-with-the-project) · [Differences from Similar Projects](#differences-from-similar-projects) · [Future Improvements](#future-improvements)
+- [Changes from Proposal](#summary-of-changes-from-the-project-proposal) · [Issues with the Project](#issues-with-the-project) · [Differences from Similar Projects](#differences-from-similar-projects) · [Future Improvements](#future-improvements)
 
 **Parts & References**
 
-[Parts List](#parts-list) · [3D Print Files](#3d-print-files) · [References](#references) · [Use of AI](#use-of-ai)
+- [Parts List](#parts-list) · [3D Print Files](#3d-print-files) · [References](#references) · [Use of AI](#use-of-ai)
 
 ## Project Description
 
