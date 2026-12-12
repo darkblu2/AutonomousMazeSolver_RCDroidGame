@@ -2,27 +2,41 @@
 
 This is our final project for ECE4180 Embedded Systems Design.
 
-<p align="center">
-  <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" height="315">
-  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
-  <img src="Images/droidsidepic.png" alt="RC Mouse Droid" height="315">
-</p>
+## Table of Contents
 
-## Contents
+- [Project Description](#project-description)
+  - [Maze](#maze)
+  - [Scoring](#scoring)
+  
+- [Peripherals](#peripherals)
+  - [ESP32-S3 (1) - RC Mouse Droid](#esp32-s3-1---rc-mouse-droid)
+  - [ESP32-S3 (2) - Player Controller](#esp32-s3-2---player-controller)
+  - [ESP32-C6 - Telemetry, Debugging and Testing](#esp32-c6---telemetry-debugging-and-testing)
+- [Wireless Communication - ESP-NOW](#wireless-communication---esp-now)
+- [Autonomous Navigation](#autonomous-navigation)
+  - [Depth-First Search (DFS)](#depth-first-search-dfs)
+  - [Dijkstra's Algorithm](#dijkstras-algorithm)
 
-**Project Report**
+- [Code Organization](#code-organization)
 
-[Project Description](#project-description) · [Peripherals](#peripherals) · [Issues with the Project](#issues-with-the-project) · [Differences from Similar Projects](#differences-from-similar-projects) · [Future Improvements](#future-improvements)
+- [Summary of Changes from the Project Proposal](#summary-of-changes-from-the-project-proposal)
+- [Issues with the Project](#issues-with-the-project)
+  - [Motor Calibration and Movement](#motor-calibration-and-movement)
+  - [Heading Estimation and Correction](#heading-estimation-and-correction)
+  - [Autonomous Navigation](#autonomous-navigation-1)
+  - [Debugging](#debugging)
+- [Differences from Similar Projects](#differences-from-similar-projects)
+- [Future Improvements](#future-improvements)
 
-**Technical Documentation**
-
-[System Implementation](#system-implementation) · [Code Organization](#code-organization) · [Changes from Proposal](#summary-of-changes-from-the-project-proposal) · [Parts List](#parts-list) · [References](#references) · [Use of AI](#use-of-ai)
-
----
+- [Parts List](#parts-list)
+  - [3D Print Files](#3d-print-files)
+- [References](#references)
+  - [Hardware and Arduino Libraries](#hardware-and-arduino-libraries)
+  - [ESP32 Communication and Peripheral Documentation](#esp32-communication-and-peripheral-documentation)
+  - [Maze, Algorithms and Telemetry](#maze-algorithms-and-telemetry)
+- [Use of AI](#use-of-ai)
 
 ## Project Description
-
-[Maze](#maze) · [Scoring](#scoring)
 
 Our project is a Star Wars-themed Maze game for people to play. A player plays as an RC Mouse Droid that attempts to escape the ship (navigate a maze) while collecting Gems and encountering different terrain (e.g. Icy floors/Burning floors), represented by Blue and Red respectively, detected by an RGB sensor. These terrain conditions affect the movement of the droid, providing a penalty or advantage depending on the path they take to the exit. Bumping into walls will incur a penalty to their score.
 
@@ -35,6 +49,12 @@ The high scores are saved in Non-Volatile Memory on the droid. During developmen
 The player must collect all four Gems before detecting the exit RFID tag, and then enter the correct exit code using the Capacitive Touch Keypad on the Player Controller. The controller checks the entered code and sends confirmation and the elapsed time to the droid, which determines whether the requirements for awarding the exit bonus have been met.
 
 ### Maze
+
+<p align="center">
+  <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" height="315">
+  &nbsp;&nbsp;&nbsp;&nbsp;&nbsp;&nbsp;
+  <img src="Images/droidsidepic.png" alt="RC Mouse Droid" height="315">
+</p>
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
 
@@ -52,11 +72,7 @@ The objective is to collect the Gems and successfully navigate the maze and exit
 | `90 s <= TIME TAKEN < 135 s` | +200 |
 | `135 s <= TIME TAKEN < 180 s` | +100 |
 
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
-
 ## Peripherals
-
-[ESP32-S3 (1) - RC Mouse Droid](#esp32-s3-1---rc-mouse-droid) · [ESP32-S3 (2) - Player Controller](#esp32-s3-2---player-controller) · [ESP32-C6 - Telemetry, Debugging and Testing](#esp32-c6---telemetry-debugging-and-testing)
 
 Our project consists of two ESP32-S3s and one ESP32-C6. The two ESP32-S3s are used for the RC Mouse Droid and the Player Controller, which also incorporates the Exit Station functionalities. The ESP32-C6 is used for telemetry, debugging and testing.
 
@@ -98,13 +114,7 @@ Used exclusively during testing and is not required for gameplay.
 | **ESP32-C6** | ESP-NOW and USB Serial | Receives wireless telemetry from the fully battery-powered droid and prints it to the Serial Monitor on a computer. |
 | **Python Logging Script** | USB Serial (pySerial) | Records timestamped sensor readings, navigation decisions, collisions and heading corrections for debugging and evaluating calibration techniques. |
 
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
-
-## System Implementation
-
-[Wireless Communication - ESP-NOW](#wireless-communication---esp-now) · [Autonomous Navigation](#autonomous-navigation) · [Code Organization](#code-organization)
-
-### Wireless Communication - ESP-NOW
+## Wireless Communication - ESP-NOW
 
 ESP-NOW is used for wireless communication between the two ESP32-S3s without requiring an external Wi-Fi router. It was also used to transmit telemetry to the ESP32-C6 during testing.
 
@@ -116,11 +126,11 @@ ESP-NOW is used for wireless communication between the two ESP32-S3s without req
 
 The Player Controller also hosts a Wi-Fi Access Point for the website.
 
-### Autonomous Navigation
+## Autonomous Navigation
 
 The autonomous navigation of the droid is divided into two main stages.
 
-#### Depth-First Search (DFS)
+### Depth-First Search (DFS)
 
 The maze is represented as a 5 x 5 grid, with arrays storing information regarding:
 
@@ -134,7 +144,7 @@ Initially, information regarding the internal walls of the maze is unknown to th
 
 DFS uses a stack to explore accessible tiles, map the maze and backtrack from dead ends until the goal tile is reached. The droid also uses the IMU to estimate its heading and perform corrections when it deviates from its intended orientation.
 
-#### Dijkstra's Algorithm
+### Dijkstra's Algorithm
 
 Following exploration, Dijkstra's algorithm uses a priority queue to determine the shortest path from the starting tile to the exit through confirmed open passages between visited tiles. Each edge has a cost of one, minimizing the number of tiles traversed within the mapped portion of the maze.
 
@@ -142,7 +152,7 @@ The droid waits for 20 seconds to allow us to physically reposition it at the st
 
 This mode is intended to show the player the shortest path they could have taken based on the mapped maze.
 
-### Code Organization
+## Code Organization
 
 | File | Description |
 | --- | --- |
@@ -154,11 +164,21 @@ This mode is intended to show the player the shortest path they could have taken
 | [TelemetryTesting](TelemetryTesting) | Individual peripheral testing and telemetry programs. |
 | [Testing](Testing) | Earlier versions of the code, experimental calibration techniques, sensor data and telemetry logs. |
 
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
+## Summary of Changes from the Project Proposal
+
+We made several changes to the peripherals and system architecture throughout the development of our project based on the functionalities we needed and the issues we encountered during testing.
+
+| Project Proposal | Final implementation |
+| --- | --- |
+| Separate ESP32-S3 Player Controller and ESP32-C6 Exit Station | Combined the Player Controller and exit code entry functionalities on one ESP32-S3. The ESP32-C6 was repurposed for wireless telemetry and debugging. |
+| SparkFun M6E Nano RFID Reader | MFRC522 (RC522) RFID Reader communicating over SPI. |
+| Two Time of Flight sensors in our initial parts list | Three VL53L0X sensors positioned at the front, left and right of the droid for wall detection, mapping and alignment. |
+| Two TCS34725 RGB sensors in our initial parts list | One APDS-9960 RGB sensor for terrain detection. |
+| Initial alignment techniques using ToF sensors | Added the ICM-20948 IMU during testing to estimate the heading and perform rotational corrections. |
+
+Combining the functionalities of the original Player Controller and Exit Station allowed us to use the same LCD, Capacitive Touch Keypad and Speaker for gameplay and exit code entry. This also allowed us to use the ESP32-C6 separately to collect telemetry while testing the fully battery-powered droid without connecting it directly to a computer.
 
 ## Issues with the Project
-
-[Motor Calibration and Movement](#motor-calibration-and-movement) · [Heading Estimation and Correction](#heading-estimation-and-correction) · [Autonomous Navigation](#autonomous-navigation-1) · [Debugging](#debugging)
 
 ### Motor Calibration and Movement
 
@@ -182,13 +202,9 @@ The accuracy of DFS mapping and shortest-path traversal depended on the droid co
 
 To assist with debugging, we transmitted telemetry wirelessly to the ESP32-C6 and used Python scripts to collect timestamped sensor readings, navigation decisions, collisions and heading corrections. This allowed us to compare the behavior reported by the software with the physical movement of the droid and iteratively evaluate different calibration techniques.
 
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
-
 ## Differences from Similar Projects
 
 Our project is similar to traditional Micromouse projects, which involve autonomously navigating and mapping a maze to determine the shortest path to a destination. However, unlike traditional maze-solving robots, our droid incorporates manual navigation through a physical controller or website, RFID Gem collection, terrain-dependent movement, collision penalties, a scoring system with persistent high scores and exit code validation. Autonomous mode serves as a "cheat code" that demonstrates the shortest path the player could have taken based on the mapped maze.
-
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
 
 ## Future Improvements
 
@@ -199,24 +215,6 @@ We would also implement multithreading by utilizing both cores of the ESP32-S3 t
 We would incorporate real-time maze visualization on the website, allowing the player to observe the detected walls, explored tiles and position of the droid as it maps the maze. Beyond gameplay, this system could be adapted for real-world safety applications, such as remotely exploring hazardous or inaccessible environments, detecting obstacles and mapping unfamiliar surroundings without requiring human presence.
 
 Finally, we would make Autonomous navigation faster by reducing unnecessary stops, optimizing sensor sampling and heading corrections, implementing more efficient 180-degree turns and allowing continuous movement through consecutive tiles. We would also incorporate terrain and turning costs into Dijkstra's algorithm to determine the fastest path rather than just the shortest path.
-
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
-
-## Summary of Changes from the Project Proposal
-
-We made several changes to the peripherals and system architecture throughout the development of our project based on the functionalities we needed and the issues we encountered during testing.
-
-| Project Proposal | Final implementation |
-| --- | --- |
-| Separate ESP32-S3 Player Controller and ESP32-C6 Exit Station | Combined the Player Controller and exit code entry functionalities on one ESP32-S3. The ESP32-C6 was repurposed for wireless telemetry and debugging. |
-| SparkFun M6E Nano RFID Reader | MFRC522 (RC522) RFID Reader communicating over SPI. |
-| Two Time of Flight sensors in our initial parts list | Three VL53L0X sensors positioned at the front, left and right of the droid for wall detection, mapping and alignment. |
-| Two TCS34725 RGB sensors in our initial parts list | One APDS-9960 RGB sensor for terrain detection. |
-| Initial alignment techniques using ToF sensors | Added the ICM-20948 IMU during testing to estimate the heading and perform rotational corrections. |
-
-Combining the functionalities of the original Player Controller and Exit Station allowed us to use the same LCD, Capacitive Touch Keypad and Speaker for gameplay and exit code entry. This also allowed us to use the ESP32-C6 separately to collect telemetry while testing the fully battery-powered droid without connecting it directly to a computer.
-
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
 
 ## Parts List
 
@@ -242,8 +240,6 @@ Combining the functionalities of the original Player Controller and Exit Station
 
 - [Mouse Droid Chassis Extension](https://www.thingiverse.com/thing:4899855)
 - [Mouse Droid](https://www.thingiverse.com/thing:1210667)
-
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
 
 ## References
 
@@ -278,10 +274,6 @@ Combining the functionalities of the original Player Controller and Exit Station
 - [Dijkstra's Algorithm](https://cp-algorithms.com/graph/dijkstra.html)
 - [pySerial Documentation](https://pyserial.readthedocs.io/en/stable/shortintro.html)
 
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
-
 ## Use of AI
 
 We used ChatGPT and Claude throughout the development of this project to assist in generating, modifying and integrating code for the ESP32s, implementing the website and autonomous navigation algorithms, debugging and exploring different calibration techniques. AI was used to assist in generating Python scripts, analyzing telemetry collected during physical testing. AI was also used in the README report for formatting and description.
-
-<p align="right"><a href="#contents">Back to Contents ↑</a></p>
