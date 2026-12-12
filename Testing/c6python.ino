@@ -1,3 +1,11 @@
+// ESP32-C6 Telemetry Receiver
+// Receives ESP-NOW telemetry from the battery-powered droid during testing.
+// Prints the received messages over Serial for collection using collect.py.
+
+// API Reference:
+// ESP-NOW: https://docs.espressif.com/projects/esp-idf/en/stable/esp32c6/api-reference/network/esp_now.html
+
+// AI assistance using ChatGPT and Claude is described in README.md.
 #include <WiFi.h>
 #include <esp_now.h>
 #include <esp_wifi.h>
