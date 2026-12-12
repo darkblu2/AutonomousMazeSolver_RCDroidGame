@@ -25,10 +25,6 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 | [TelemetryTesting](TelemetryTesting) | Individual peripheral testing and telemetry programs. |
 | [Testing](Testing) | Earlier versions of the code, experimental calibration techniques, sensor data and telemetry logs. |
 
-The manual.ino and autonomous.ino files are used together as two tabs of the same Arduino sketch on the ESP32-S3 of the droid. The sender.ino file is uploaded separately to the ESP32-S3 of the Player Controller.
-
-The ESP32-C6 telemetry receiver is used exclusively for testing. The remaining testing files represent different stages of development and are not intended to be compiled together.
-
 ### Scoring
 
 | Event | Points |
