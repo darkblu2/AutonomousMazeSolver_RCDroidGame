@@ -2,36 +2,26 @@
 
 This is our final project for ECE4180 Embedded Systems Design.
 
-## Table of Contents
+## Contents
 
-- [Project Description](#project-description)
-  - [Maze](#maze)
-  - [Scoring](#scoring)
-- [Peripherals](#peripherals)
-  - [ESP32-S3 (1) - RC Mouse Droid](#esp32-s3-1---rc-mouse-droid)
-  - [ESP32-S3 (2) - Player Controller](#esp32-s3-2---player-controller)
-  - [ESP32-C6 - Telemetry, Debugging and Testing](#esp32-c6---telemetry-debugging-and-testing)
-- [Wireless Communication - ESP-NOW](#wireless-communication---esp-now)
-- [Autonomous Navigation](#autonomous-navigation)
-  - [Depth-First Search (DFS)](#depth-first-search-dfs)
-  - [Dijkstra's Algorithm](#dijkstras-algorithm)
-- [Code Organization](#code-organization)
-- [Summary of Changes from the Project Proposal](#summary-of-changes-from-the-project-proposal)
-- [Issues with the Project](#issues-with-the-project)
-  - [Motor Calibration and Movement](#motor-calibration-and-movement)
-  - [Heading Estimation and Correction](#heading-estimation-and-correction)
-  - [Autonomous Navigation](#autonomous-navigation-1)
-  - [Debugging](#debugging)
-- [Differences from Similar Projects](#differences-from-similar-projects)
-- [Future Improvements](#future-improvements)
-- [Parts List](#parts-list)
-  - [3D Print Files](#3d-print-files)
-- [References](#references)
-  - [Hardware and Arduino Libraries](#hardware-and-arduino-libraries)
-  - [ESP32 Communication and Peripheral Documentation](#esp32-communication-and-peripheral-documentation)
-  - [Maze, Algorithms and Telemetry](#maze-algorithms-and-telemetry)
-- [Use of AI](#use-of-ai)
+**Project Report**
 
+[Project Description](#project-description) ·
+[Peripherals](#peripherals) ·
+[Issues with the Project](#issues-with-the-project) ·
+[Differences from Similar Projects](#differences-from-similar-projects) ·
+[Future Improvements](#future-improvements)
+
+**Technical Documentation**
+
+[System Implementation](#system-implementation) ·
+[Code Organization](#code-organization) ·
+[Changes from Proposal](#summary-of-changes-from-the-project-proposal) ·
+[Parts List](#parts-list) ·
+[References](#references) ·
+[Use of AI](#use-of-ai)
+
+---
 ## Project Description
 
 Our project is a Star Wars-themed Maze game for people to play. A player plays as an RC Mouse Droid that attempts to escape the ship (navigate a maze) while collecting Gems and encountering different terrain (e.g. Icy floors/Burning floors), represented by Blue and Red respectively, detected by an RGB sensor. These terrain conditions affect the movement of the droid, providing a penalty or advantage depending on the path they take to the exit. Bumping into walls will incur a penalty to their score.
