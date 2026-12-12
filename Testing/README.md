@@ -1,1 +1,1 @@
-Contains earlier versions of the code developed throughout the project, including different implementations of Manual and Autonomous modes, motor calibration, maze traversal, wireless communication and exit code validation. Also contains CSV files documenting the calibration tests, sensor readings and observations, along with telemetry logs collected during physical testing of the droid.
+Contains earlier versions of the code, experimental calibration techniques, sensor data and telemetry logs.
