@@ -1,3 +1,19 @@
+// ESP32-S3 Player Controller
+// Handles manual control, website hosting, exit code validation,
+// LCD display, audio feedback and wireless communication.
+
+// Libraries and API References:
+// Adafruit GFX: https://github.com/adafruit/Adafruit-GFX-Library
+// ST7789 LCD: https://github.com/adafruit/Adafruit-ST7735-Library
+// MPR121: https://github.com/adafruit/Adafruit_MPR121
+// ESP-NOW: https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/network/esp_now.html
+// Wi-Fi: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/wifi.html
+// GPIO and Interrupts: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/gpio.html
+// PWM: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/ledc.html
+// ADC: https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html
+
+// ESP-NOW configuration also follows ECE 4180 course slides (Slide 35).
+// AI assistance using ChatGPT and Claude is described in README.md.
 #include <Arduino.h>
 #include <WiFi.h>
 #include <esp_now.h>
