@@ -153,6 +153,10 @@ We would incorporate real-time maze visualization on the website, allowing the p
 
 Finally, we would make Autonomous navigation faster by reducing unnecessary stops, optimizing sensor sampling and heading corrections, implementing more efficient 180-degree turns and allowing continuous movement through consecutive tiles. We would also incorporate terrain and turning costs into Dijkstra's algorithm to determine the fastest path rather than just the shortest path.
 
+### Differences from Similar Projects
+
+Our project is similar to traditional Micromouse projects, which involve autonomously navigating and mapping a maze to determine the shortest path to a destination. However, our project unlike traditional maze-solving robots, our droid incorporates RFID Gem collection, terrain-dependent movement, collision penalties, a scoring system with persistent high scores and exit code validation. Autonomous mode serves as a "cheat code" that demonstrates the shortest path the player could have taken based on the mapped maze.
+
 ### Summary of Changes from the Project Proposal
 
 We made several changes to the peripherals and system architecture throughout the development of our project based on the functionalities we needed and the issues we encountered during testing.
