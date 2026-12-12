@@ -32,7 +32,7 @@ The high scores are saved in Non-Volatile Memory on the droid. During developmen
 
 The player must collect all four Gems before detecting the exit RFID tag, and then enter the correct exit code using the Capacitive Touch Keypad on the Player Controller. The controller checks the entered code and sends confirmation and the elapsed time to the droid, which determines whether the requirements for awarding the exit bonus have been met.
 
-### Maze
+#### Maze
 
 <p align="center">
   <img src="Images/finalproject_rcdroid_maze_formatted.png" alt="Maze Layout" height="315">
@@ -42,7 +42,7 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
 
-### Scoring
+#### Scoring
 
 | Event | Points |
 | --- | ---: |
@@ -58,7 +58,7 @@ The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. 
 
 Our project consists of two ESP32-S3s and one ESP32-C6. The two ESP32-S3s are used for the RC Mouse Droid and the Player Controller, which also has Exit Station functionalities. The ESP32-C6 is used for telemetry, debugging and testing.
 
-### ESP32-S3 (1) - RC Mouse Droid
+#### ESP32-S3 (1) - RC Mouse Droid
 
 Responsible for motor control, sensor readings, Gem and terrain detection, scoring and autonomous navigation.
 
@@ -76,7 +76,7 @@ Responsible for motor control, sensor readings, Gem and terrain detection, scori
 - **Non-Volatile Storage (NVS):** Stores the high score in flash memory and retains it across resets and power cycles.
 - **RFID Gem collection:** During development, we also wrote a digit of the 4-digit exit code and its position to the Non-Volatile Memory of the RFID tags. In the integrated game, the UID of each tag is read to identify the Gem and determine whether it has already been collected. The controller uses the corresponding Gem index to reveal a digit of the exit code.
 
-### ESP32-S3 (2) - Player Controller
+#### ESP32-S3 (2) - Player Controller
 
 Responsible for user inputs, wireless movement commands, game information, sound and display feedback, website hosting and exit code validation.
 
@@ -94,7 +94,7 @@ Responsible for user inputs, wireless movement commands, game information, sound
 
 - **Wi-Fi Access Point and Website:** Allows the player to send timed movement commands and view Gems collected, elapsed time, revealed exit code digits and scores.
 
-### ESP32-C6 - Telemetry, Debugging and Testing
+#### ESP32-C6 - Telemetry, Debugging and Testing
 
 Used exclusively for testing. The ESP32-C6 receives wireless telemetry from the fully battery-powered droid via ESP-NOW and prints it to the Serial Monitor on a computer.
 
@@ -112,7 +112,7 @@ Used exclusively for testing. The ESP32-C6 receives wireless telemetry from the 
 
 The Autonomous mode is designed to map different configurations of the 5 x 5 grid without requiring a predefined wall map. Its ability to find and traverse the shortest path depends on the accuracy of the mapping and physical movement of the droid.
 
-### Depth-First Search (DFS)
+#### Depth-First Search (DFS)
 
 The maze is represented as a 5 x 5 grid, with arrays storing information regarding:
 
@@ -126,7 +126,7 @@ Initially, information regarding the internal walls of the maze is unknown to th
 
 DFS uses a stack to explore accessible tiles, map the maze and backtrack from dead ends until the goal tile is reached. The droid also uses the IMU to estimate its heading and perform corrections when it deviates from its intended orientation.
 
-### Dijkstra's Algorithm
+#### Dijkstra's Algorithm
 
 Following exploration, Dijkstra's algorithm uses a priority queue to determine the shortest path from the starting tile to the exit through confirmed open passages between visited tiles. Each edge has a cost of one, minimizing the number of tiles traversed within the mapped portion of the maze.
 
@@ -156,7 +156,7 @@ The droid waits for 20 seconds to allow us to physically reposition it at the st
 
 ## Issues with the Project
 
-### Motor Calibration and Movement
+#### Motor Calibration and Movement
 
 One of the main issues we encountered was getting the droid to consistently move straight and rotate by the intended angle.
 
@@ -164,7 +164,7 @@ Since the DC motors do not have encoders, we had to experimentally determine the
 
 Additionally, immediately stopping the motors or driving at high speeds caused the droid to overshoot in one direction while traversing in a straight line, affecting its alignment which at times became a compounded error causing the droid to crash into the walls of the maze. We implemented PWM ramping when stopping the motors to reduce this effect.
 
-### Heading Estimation and Correction
+#### Heading Estimation and Correction
 
 We initially used the Time of Flight sensors alone to assist in correcting the alignment of the droid. However, the individual sensors gave different readings at the same physical distance, making it difficult to estimate our heading and map the walls consistently. We used a dead end of the maze to calibrate the sensors. We later added an IMU, integrating angular velocity readings over time to estimate the heading of the droid, and implemented gyroscope bias calibration and heading correction using small rotational pulses. Following collisions, the estimated angular deviation was sometimes significantly greater than the actual physical deviation. We experimented with different pulse durations, correction gains and settling times to reduce overcorrection.
 
@@ -209,14 +209,14 @@ The peripheral descriptions and interfaces are listed under [Peripherals and Fea
 
 </details>
 
-### 3D Print Files
+#### 3D Print Files
 
 - [Mouse Droid Chassis Extension](https://www.thingiverse.com/thing:4899855)
 - [Mouse Droid](https://www.thingiverse.com/thing:1210667)
 
 ## References
 
-### Hardware and Arduino Libraries
+#### Hardware and Arduino Libraries
 
 - [Adafruit VL53L0X Time of Flight Sensor Library](https://github.com/adafruit/Adafruit_VL53L0X)
 - [Adafruit ICM20X Library (ICM-20948 IMU)](https://github.com/adafruit/Adafruit_ICM20X)
@@ -229,7 +229,7 @@ The peripheral descriptions and interfaces are listed under [Peripherals and Fea
 - [SparkFun TB6612FNG Arduino Library](https://github.com/sparkfun/SparkFun_TB6612FNG_Arduino_Library)
 - [HC-SR04 Arduino Library](https://github.com/d03n3rfr1tz3/HC-SR04)
 
-### ESP32 Communication and Peripheral Documentation
+#### ESP32 Communication and Peripheral Documentation
 
 - [Espressif ESP-NOW Programming Guide](https://docs.espressif.com/projects/esp-idf/en/stable/esp32s3/api-reference/network/esp_now.html)
 - [Arduino-ESP32 Wi-Fi API](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/wifi.html)
@@ -240,7 +240,7 @@ The peripheral descriptions and interfaces are listed under [Peripherals and Fea
 - [Arduino-ESP32 ADC](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/adc.html)
 - [Arduino-ESP32 Preferences (Non-Volatile Storage)](https://docs.espressif.com/projects/arduino-esp32/en/latest/api/preferences.html)
 
-### Maze, Algorithms and Telemetry
+#### Maze, Algorithms and Telemetry
 
 - [Maze Layout - Mazes Simple Puzzle Five](https://www.mazes.ws/mazes-simple-puzzle-five.htm)
 - [Depth-First Search](https://cp-algorithms.com/graph/depth-first-search.html)
