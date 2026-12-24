@@ -249,4 +249,4 @@ The peripheral descriptions and interfaces are listed under [Peripherals and Fea
 
 ## Use of AI
 
-We used ChatGPT and Claude throughout the development of this project to assist in generating, modifying and integrating code for the ESP32s, implementing the website and autonomous navigation algorithms, debugging and exploring different calibration techniques. AI was used to assist in generating Python scripts, analyzing telemetry collected during physical testing. AI was also used in the README report for formatting and description.
+We used ChatGPT and Claude throughout the development of this project to assist in generating, modifying and integrating code for the ESP32s, implementing the website and autonomous navigation algorithms, debugging and exploring different calibration techniques. AI was used to assist in generating Python scripts, analyzing telemetry collected during physical testing.
