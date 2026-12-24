@@ -1,12 +1,13 @@
 # AutonomousMazeSolver_RCDroidGame
 
-This is our final project for ECE4180 Embedded Systems Design.
+This is our final project for ECE 4180 Embedded Systems Design at Georgia Tech. We developed a battery-powered RC Droid that combines ESP-NOW wireless communication, sensor-based navigation, RFID Gem collection and Autonomous maze exploration using Depth-First Search (DFS) and Dijkstra's algorithm.
 
 ## Table of Contents
 
 **[Project Description](#project-description)**
 
-- [Maze](#maze) · [Scoring](#scoring)
+- [Maze](#maze) · [Demonstration](#demonstration) · [Scoring](#scoring)
+
 
 **[Peripherals and Features](#peripherals-and-features)**
 
@@ -41,6 +42,10 @@ The player must collect all four Gems before detecting the exit RFID tag, and th
 </p>
 
 The maze consists of a 5 x 5 grid with each tile measuring approximately 31 cm. RFID Gems and different colored terrain tiles are placed throughout the maze.
+
+### Demonstration
+
+[View the Autonomous Maze Traversal Video](Images/autonomoustraversalvideo.mp4)
 
 ### Scoring
 
@@ -143,6 +148,8 @@ The droid waits for 20 seconds to allow us to physically reposition it at the st
 | [TelemetryTesting/collect.py](TelemetryTesting/collect.py) | Python script used to collect timestamped telemetry for debugging and calibration. |
 | [TelemetryTesting](TelemetryTesting) | Individual peripheral testing and telemetry programs. |
 | [Testing](Testing) | Earlier versions of the code, experimental calibration techniques, sensor data and telemetry logs. |
+| [schematic](schematic) | KiCad schematics and circuit diagram images for the Motor Board and Player Controller. |
+| [Images](Images) | Maze layout, photographs of the RC Droid and a video of the Autonomous traversal. |
 
 ## Summary of Changes from the Project Proposal
 
